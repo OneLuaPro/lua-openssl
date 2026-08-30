@@ -255,6 +255,12 @@ const X509_ALGOR *OCSP_resp_get0_tbs_sigalg(const OCSP_BASICRESP *bs);
 
 #endif /* < 1.1.0 */
 
+/* EVP_PKEY_dup was introduced in OpenSSL 3.0. Provide fallback for older versions. */
+#if OPENSSL_VERSION_NUMBER < 0x30000000L || defined(LIBRESSL_VERSION_NUMBER)
+EVP_PKEY *EVP_PKEY_dup(EVP_PKEY *pkey);
+#endif
+
+
 #define AUXILIAR_SETOBJECT(L, cval, ltype, idx, lvar) \
   do {                                                \
   int n = (idx < 0)?idx-1:idx;                        \
@@ -332,7 +338,7 @@ int openssl_push_x509_signature(lua_State *L, const X509_ALGOR *alg, const ASN1_
 #define PUSH_ASN1_OCTET_STRING(L, s)      openssl_push_asn1(L, (ASN1_STRING*)(s),  V_ASN1_OCTET_STRING)
 #define PUSH_ASN1_STRING(L, s)            openssl_push_asn1(L, (ASN1_STRING*)(s),  V_ASN1_UNDEF)
 
-int openssl_push_xname_asobject(lua_State*L, X509_NAME* xname);
+int openssl_push_xname_asobject(lua_State*L, const X509_NAME* xname);
 int openssl_push_bit_string_bitname(lua_State* L, const BIT_STRING_BITNAME* name);
 
 ASN1_OBJECT* openssl_get_asn1object(lua_State*L, int idx, int retnil);

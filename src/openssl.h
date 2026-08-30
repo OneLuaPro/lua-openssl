@@ -61,7 +61,7 @@
 /*                              MNNFFPPS  */
 #define LOPENSSL_VERSION_NUM  0x00b0000f
 #ifndef LOPENSSL_VERSION
-#define LOPENSSL_VERSION  "0.11.0"
+#define LOPENSSL_VERSION  "0.11.1"
 #endif
 
 #if OPENSSL_VERSION_NUMBER >= 0x10000000L
@@ -105,5 +105,11 @@ int luaopen_provider(lua_State *L);
 #endif
 int luaopen_kdf(lua_State *L);
 int luaopen_srp(lua_State *L);
+
+/* PQC SSL/TLS integration */
+#if (OPENSSL_VERSION_NUMBER >= 0x30000000L) && !defined(LIBRESSL_VERSION_NUMBER)
+int luaopen_ssl_pqc(lua_State *L);
+void ssl_pqc_register_ctx_methods(lua_State *L, int ctx_idx);
+#endif
 
 #endif

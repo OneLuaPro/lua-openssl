@@ -179,12 +179,15 @@ _code_ can pass to openssl.error() to get more error information.
 */
 static int openssl_error_string(lua_State *L)
 {
-  unsigned long val = ERR_get_error();
+  unsigned long  val = ERR_get_error();
+  const char    *reason;
   if (val == 0) return 0;
 
   val = (unsigned long)luaL_optinteger(L, 1, val);
 
-  lua_pushstring(L, ERR_reason_error_string(val));
+  /* ERR_reason_error_string() may return NULL; never push NULL as a string */
+  reason = ERR_reason_error_string(val);
+  lua_pushstring(L, reason ? reason : "UNKNOWN ERROR");
   lua_pushstring(L, ERR_lib_error_string(val));
   lua_pushinteger(L, val);
 
@@ -548,7 +551,9 @@ openssl_initialize()
             sizeof(LOPENSSL_VERSION LUA_VERSION OPENSSL_VERSION_TEXT));
 #else
   OPENSSL_init_ssl(OPENSSL_INIT_ENGINE_ALL_BUILTIN |
+#if defined (OPENSSL_INIT_ENGINE_OPENSSL)
                    OPENSSL_INIT_ENGINE_OPENSSL |
+#endif
                    OPENSSL_INIT_LOAD_CRYPTO_STRINGS |
                    OPENSSL_INIT_LOAD_SSL_STRINGS |
                    OPENSSL_INIT_ADD_ALL_CIPHERS |
@@ -658,6 +663,13 @@ luaopen_openssl(lua_State *L)
 
   luaopen_ssl(L);
   lua_setfield(L, -2, "ssl");
+
+#if (OPENSSL_VERSION_NUMBER >= 0x30000000L) && !defined(LIBRESSL_VERSION_NUMBER)
+  /* Register PQC TLS integration methods into ssl.ctx */
+  lua_getfield(L, -1, "ssl");
+  luaopen_ssl_pqc(L);
+  lua_pop(L, 1);
+#endif
 
   /* third part */
   luaopen_bn(L);
