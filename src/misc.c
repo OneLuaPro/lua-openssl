@@ -143,7 +143,17 @@ openssl_is_null_digest_name(const char *name)
 static int
 pkey_is_sm2_typed(const EVP_PKEY *pkey)
 {
-  return EVP_PKEY_id(pkey) == NID_sm2;
+  if (EVP_PKEY_id(pkey) == NID_sm2) return 1;
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L && !defined(LIBRESSL_VERSION_NUMBER)
+  /* A provider-native SM2 key -- read back from DER/PEM without a type hint --
+   * has EVP_PKEY_id() == -1, and it still has to be signed with SM3: its
+   * keymgmt is the SM2 one (openssl_pkey_is_sm2() now asks the curve through
+   * the PARAM API, see src/pkey.c).  Without this arm such a key came out of
+   * the default-digest helper as sha256 -- the one digest SM2 cannot use.
+   * The 1.1.1 concern above does not apply here: this arm is 3.0+ only. */
+  if (EVP_PKEY_id(pkey) == -1 && openssl_pkey_is_sm2(pkey)) return 1;
+#endif
+  return 0;
 }
 #endif
 

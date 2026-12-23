@@ -231,10 +231,22 @@ openssl_pkey_is_sm2(const EVP_PKEY *pkey)
 #endif
 
   id = EVP_PKEY_base_id(pkey);
-  if (id == EVP_PKEY_EC) {
 #if OPENSSL_VERSION_NUMBER >= 0x30000000L && !defined(LIBRESSL_VERSION_NUMBER)
-    /* OpenSSL 3.0+ way: use PARAM API to get curve name */
-    char curve_name[256];
+  /* OpenSSL 3.0+ way: ask the PARAM API for the curve name.
+   *
+   * The NID alone is not enough on 3.x.  A key read back from DER/PEM without
+   * a type hint is *provider-native*: EVP_PKEY_get_id() is -1 and
+   * EVP_PKEY_base_id() is EVP_PKEY_NONE (0), so a `base_id == EVP_PKEY_EC`
+   * test answers "not SM2" for a perfectly good SM2 key -- silently.  What
+   * keyed off that answer: the encrypt/decrypt/ctx type gate refused such a
+   * key, EVP_PKEY_CTX_set1_id() was never called for it (so a custom SM2 user
+   * id was dropped and the default ZA id signed/verified instead), and the
+   * default digest for signing stayed sha256.  The curve is still reported
+   * through OSSL_PKEY_PARAM_GROUP_NAME for both flavours, so ask the PARAM
+   * API whenever the id is EC *or* unknown.  (A non-EC provider-native key
+   * simply has no group name and falls through to 0.) */
+  if (id == EVP_PKEY_EC || id == EVP_PKEY_NONE) {
+    char   curve_name[256];
     size_t curve_name_len = sizeof(curve_name);
     if (EVP_PKEY_get_utf8_string_param(pkey, OSSL_PKEY_PARAM_GROUP_NAME,
                                         curve_name, sizeof(curve_name), &curve_name_len)) {
@@ -246,15 +258,18 @@ openssl_pkey_is_sm2(const EVP_PKEY *pkey)
       int curve = OBJ_sn2nid(curve_name);
       return curve == NID_sm2;
     }
+  }
+  return 0;
 #else
+  if (id == EVP_PKEY_EC) {
     /* OpenSSL 1.x way */
     const EC_KEY   *ec = EVP_PKEY_get0_EC_KEY((EVP_PKEY *)pkey);
     const EC_GROUP *grp = EC_KEY_get0_group(ec);
     int             curve = EC_GROUP_get_curve_name(grp);
     return curve == NID_sm2;
-#endif
   }
   return 0;
+#endif
 }
 #endif
 
