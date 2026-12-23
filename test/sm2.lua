@@ -114,3 +114,40 @@ function TestSM2:TestSM2_SignVerify()
   sig = assert(pri:sign(msg, "sm3"))
   assert(pub:verify(msg, sig, "sm3"))
 end
+
+function TestSM2:TestSM2_EncryptDecrypt()
+  local pri = pkey.new("ec", "SM2")
+  local pub = pri:get_public()
+  for _, n in ipairs{ 16, 32, 200 } do
+    local msg = openssl.random(n)
+    local ct = assert(pub:encrypt(msg)) -- before the fix: bad argument #1
+    assert(#ct > 72, "SM2 ciphertext must not be bounded by EVP_PKEY_size (72)")
+    lu.assertEquals(msg, pri:decrypt(ct))
+  end
+  -- pkey.encrypt/pkey.decrypt are the very same C functions
+  local msg = openssl.random(16)
+  local ct = assert(pkey.encrypt(pub, msg))
+  assert(#ct > 72)
+  lu.assertEquals(msg, pkey.decrypt(pri, ct))
+  -- a second key must not be able to open it
+  lu.assertNil(pkey.new("ec", "SM2"):decrypt(pub:encrypt("x")))
+  openssl.clear_error() -- the refused decryptions above leave entries behind
+end
+
+function TestSM2:TestSM2_EncryptDecryptCtx()
+  local pri = pkey.new("ec", "SM2")
+  local pub = pri:get_public()
+  local msg = openssl.random(32)
+
+  -- pkey:ctx() used to be gated on RSA as well
+  local ct = assert(pub:ctx():encrypt_init():encrypt(msg))
+  assert(#ct > 72)
+  lu.assertEquals(msg, pri:ctx():decrypt_init():decrypt(ct))
+
+  -- the padding argument is RSA-only, the SM2 path must ignore it
+  lu.assertEquals(msg, pri:decrypt(pub:encrypt(msg, "pkcs1"), "pkcs1"))
+
+  -- input that is not an SM2 ciphertext answers nil, not an error
+  lu.assertNil(pri:decrypt("not a ciphertext"))
+  openssl.clear_error()
+end

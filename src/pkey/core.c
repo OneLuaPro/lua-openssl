@@ -1044,7 +1044,7 @@ int openssl_pkey_export(lua_State *L)
 }
 
 /* ========================================================================
- * openssl_pkey_encrypt / decrypt (RSA only)
+ * openssl_pkey_encrypt / decrypt (RSA and SM2)
  * ======================================================================== */
 
 /***
@@ -1053,8 +1053,31 @@ int openssl_pkey_export(lua_State *L)
  * supports 6 padding modes. They are: pkcs1, sslv23, no, oaep, x931, pss.
  * @function encrypt
  * @tparam string data data to be encrypted
- * @tparam string[opt='pkcs1'] string padding padding mode
+ * @tparam[opt='pkcs1'] string padding padding mode, RSA only; parsed and validated
+ *  for an SM2 key too, but no padding is applied there
  * @treturn string encrypted message
+ * @treturn[2] nil on failure
+ *
+ * RSA and SM2 keys are accepted (`pub:encrypt(data)` and
+ * `pkey.encrypt(pub, data)` are the same call); any other key type raises an
+ * argument error.
+ *
+ * For SM2 the ciphertext is the DER `SM2Cipher` that OpenSSL produces,
+ * `SEQUENCE { x INTEGER, y INTEGER, C3 OCTET STRING, C2 OCTET STRING }` -- not
+ * the bare GB/T 32918 `C1‖C3‖C2` concatenation.  Callers that need the bare
+ * form unwrap the SEQUENCE themselves.  Its length is not `EVP_PKEY_size()`
+ * (72 for an SM2 key): a 16 byte plaintext gives 122..124 bytes, 32 bytes 141,
+ * 200 bytes 311, so it is always larger than the key size and the length has to
+ * be asked of OpenSSL before the output buffer is allocated.
+ *
+ * SM2 encryption always uses the default user id `1234567812345678`; unlike
+ * sign/verify it takes no `distid`, and an SM2 key has no padding mode.
+ *
+ * @see openssl/evp.h:EVP_PKEY_encrypt
+ * @usage
+ * local pub = pkey.get_public(pkey.new('ec', 'SM2'))
+ * local ct = assert(pub:encrypt('hello sm2'))
+ * print(#ct)                       --> larger than EVP_PKEY_size(): 72
  */
 int
 openssl_pkey_encrypt(lua_State *L)
@@ -1064,23 +1087,38 @@ openssl_pkey_encrypt(lua_State *L)
   const char   *data = luaL_checklstring(L, 2, &dlen);
   int           padding = openssl_get_padding(L, 3, "pkcs1");
   ENGINE       *engine = lua_isnoneornil(L, 4) ? NULL : CHECK_OBJECT(4, ENGINE, "openssl.engine");
-  size_t        clen = EVP_PKEY_size(pkey);
   EVP_PKEY_CTX *ctx = NULL;
   int           ret = 0;
   int           typ = EVP_PKEY_type(EVP_PKEY_id(pkey));
+  int           is_sm2 = 0;
 
-  luaL_argcheck(
-    L, typ == EVP_PKEY_RSA || typ == EVP_PKEY_RSA2, 1, "EVP_PKEY must be of type RSA or RSA2");
+#if defined(OPENSSL_SUPPORT_SM2)
+  is_sm2 = openssl_pkey_is_sm2(pkey);
+#endif
+
+  luaL_argcheck(L, typ == EVP_PKEY_RSA || typ == EVP_PKEY_RSA2 || is_sm2, 1,
+                "EVP_PKEY must be of type RSA, RSA2 or SM2");
 
   ctx = EVP_PKEY_CTX_new(pkey, engine);
-  if (EVP_PKEY_encrypt_init(ctx) == 1) {
-    if (EVP_PKEY_CTX_set_rsa_padding(ctx, padding) == 1) {
-      byte *buf = malloc(clen);
-      if (EVP_PKEY_encrypt(ctx, buf, &clen, (const unsigned char *)data, dlen) == 1) {
-        lua_pushlstring(L, (const char *)buf, clen);
-        ret = 1;
+  if (ctx != NULL && EVP_PKEY_encrypt_init(ctx) == 1) {
+    /* SM2 has no padding mode, so the RSA-only ctrl is skipped for it. */
+    if (is_sm2 || EVP_PKEY_CTX_set_rsa_padding(ctx, padding) == 1) {
+      /* The SM2 ciphertext is a variable-length DER SEQUENCE (122..311 bytes)
+       * that is not bounded by EVP_PKEY_size() -- 72 for an SM2 key -- so the
+       * length is queried first, the same two-pass pattern ctx:encrypt() uses.
+       * RSA answers the key size on both passes, exactly as before. */
+      size_t outlen = 0;
+
+      if (EVP_PKEY_encrypt(ctx, NULL, &outlen, (const unsigned char *)data, dlen) == 1) {
+        byte *buf = malloc(outlen);
+
+        if (buf != NULL
+            && EVP_PKEY_encrypt(ctx, buf, &outlen, (const unsigned char *)data, dlen) == 1) {
+          lua_pushlstring(L, (const char *)buf, outlen);
+          ret = 1;
+        }
+        free(buf);
       }
-      free(buf);
     }
   }
   EVP_PKEY_CTX_free(ctx);
@@ -1093,9 +1131,21 @@ openssl_pkey_encrypt(lua_State *L)
  * pair with encrypt
  * @function decrypt
  * @tparam string data data to be decrypted
- * @tparam string[opt='pkcs1'] string padding padding mode
+ * @tparam[opt='pkcs1'] string padding padding mode, RSA only; parsed and validated
+ *  for an SM2 key too, but no padding is applied there
  * @treturn[1] string result
  * @treturn[2] nil
+ *
+ * Accepts RSA and SM2 keys, the counterpart of encrypt().  SM2 answers a
+ * plaintext that is shorter than the ciphertext it was given -- the plaintext
+ * length is asked of OpenSSL first, so the 72 bytes `EVP_PKEY_size()` reports
+ * for an SM2 key no longer caps the result.  A ciphertext that was produced
+ * with another key (or tampered with) returns nil rather than raising.
+ *
+ * @see openssl/evp.h:EVP_PKEY_decrypt
+ * @usage
+ * local ct = assert(pub:encrypt('hello sm2'))
+ * assert(pri:decrypt(ct) == 'hello sm2')
  */
 int
 openssl_pkey_decrypt(lua_State *L)
@@ -1105,24 +1155,35 @@ openssl_pkey_decrypt(lua_State *L)
   const char   *data = luaL_checklstring(L, 2, &dlen);
   int           padding = openssl_get_padding(L, 3, "pkcs1");
   ENGINE       *engine = lua_isnoneornil(L, 4) ? NULL : CHECK_OBJECT(4, ENGINE, "openssl.engine");
-  size_t        clen = EVP_PKEY_size(pkey);
   EVP_PKEY_CTX *ctx = NULL;
   int           ret = 0;
   int           type = EVP_PKEY_type(EVP_PKEY_id(pkey));
+  int           is_sm2 = 0;
 
-  luaL_argcheck(
-    L, type == EVP_PKEY_RSA || type == EVP_PKEY_RSA2, 1, "EVP_PKEY must be of type RSA or RSA2");
+#if defined(OPENSSL_SUPPORT_SM2)
+  is_sm2 = openssl_pkey_is_sm2(pkey);
+#endif
+
+  luaL_argcheck(L, type == EVP_PKEY_RSA || type == EVP_PKEY_RSA2 || is_sm2, 1,
+                "EVP_PKEY must be of type RSA, RSA2 or SM2");
 
   ctx = EVP_PKEY_CTX_new(pkey, engine);
-  if (EVP_PKEY_decrypt_init(ctx) == 1) {
-    if (EVP_PKEY_CTX_set_rsa_padding(ctx, padding) == 1) {
-      byte *buf = malloc(clen);
+  if (ctx != NULL && EVP_PKEY_decrypt_init(ctx) == 1) {
+    if (is_sm2 || EVP_PKEY_CTX_set_rsa_padding(ctx, padding) == 1) {
+      /* Same two-pass length query as encrypt: an SM2 plaintext is not
+       * EVP_PKEY_size() bytes, and RSA answers the key size both times. */
+      size_t outlen = 0;
 
-      if (EVP_PKEY_decrypt(ctx, buf, &clen, (const unsigned char *)data, dlen) == 1) {
-        lua_pushlstring(L, (const char *)buf, clen);
-        ret = 1;
+      if (EVP_PKEY_decrypt(ctx, NULL, &outlen, (const unsigned char *)data, dlen) == 1) {
+        byte *buf = malloc(outlen);
+
+        if (buf != NULL
+            && EVP_PKEY_decrypt(ctx, buf, &outlen, (const unsigned char *)data, dlen) == 1) {
+          lua_pushlstring(L, (const char *)buf, outlen);
+          ret = 1;
+        }
+        free(buf);
       }
-      free(buf);
     }
   }
   EVP_PKEY_CTX_free(ctx);
@@ -1138,7 +1199,18 @@ openssl_pkey_decrypt(lua_State *L)
  * create EVP_PKEY_CTX context for public key operations
  * @function ctx
  * @tparam[opt] openssl.engine engine optional engine for hardware acceleration
- * @treturn evp_pkey_ctx public key context object for RSA operations
+ * @treturn evp_pkey_ctx public key context object for RSA and SM2 operations
+ * @treturn[2] nil
+ * @treturn[2] string error message
+ *
+ * The context is bound to the key, so ctx:encrypt()/ctx:decrypt()/ctx:sign()
+ * work on RSA and SM2 keys alike.  SM2 encryption always uses the default user
+ * id `1234567812345678`: a `distid` ctrl only has an effect on sign/verify.
+ *
+ * @see openssl/evp.h:EVP_PKEY_CTX_new
+ * @usage
+ * local ctx = pkey.new('ec', 'SM2'):ctx()
+ * local ct = assert(ctx:encrypt_init():encrypt('hello sm2'))
  */
 int
 openssl_pkey_ctx(lua_State *L)
@@ -1147,9 +1219,14 @@ openssl_pkey_ctx(lua_State *L)
   ENGINE       *engine = lua_isnoneornil(L, 2) ? NULL : CHECK_OBJECT(2, ENGINE, "openssl.engine");
   EVP_PKEY_CTX *ctx = NULL;
   int           typ = EVP_PKEY_type(EVP_PKEY_id(pkey));
+  int           is_sm2 = 0;
 
-  luaL_argcheck(
-    L, typ == EVP_PKEY_RSA || typ == EVP_PKEY_RSA2, 1, "EVP_PKEY must be of type RSA or RSA2");
+#if defined(OPENSSL_SUPPORT_SM2)
+  is_sm2 = openssl_pkey_is_sm2(pkey);
+#endif
+
+  luaL_argcheck(L, typ == EVP_PKEY_RSA || typ == EVP_PKEY_RSA2 || is_sm2, 1,
+                "EVP_PKEY must be of type RSA, RSA2 or SM2");
 
   ctx = EVP_PKEY_CTX_new(pkey, engine);
   if (ctx) {
@@ -1245,6 +1322,20 @@ openssl_pkey_ctx_keygen(lua_State *L)
  *  value string handed to `EVP_PKEY_CTX_ctrl_str()` when type is a string
  * @tparam[opt=0] integer p2 ctrl p2 value, only for the numeric form
  * @treturn boolean true when OpenSSL accepted the control
+ *
+ * Only `ret > 0` is reported as true, so OpenSSL's -2 "unsupported" (and -1)
+ * both read as false, exactly as before.  A control the ctx does not know at
+ * all is therefore indistinguishable from one that was refused: `distid` on
+ * an SM2 key answers false after encrypt_init()/decrypt_init() on OpenSSL
+ * 4.1.1, and SM2 encryption always uses the default user id
+ * `1234567812345678` -- only sign/verify honour a custom `distid`.  On a
+ * keygen ctx the same call answers true, which says nothing about encryption.
+ *
+ * @see openssl/evp.h:EVP_PKEY_CTX_ctrl_str
+ * @usage
+ * local ctx = pkey.new('rsa', 2048):ctx()
+ * local ok = ctx:encrypt_init():ctrl('rsa_padding_mode', 'oaep')
+ * print(ok)                        --> true
  */
 int
 openssl_pkey_ctx_ctrl(lua_State *L)
