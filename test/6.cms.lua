@@ -107,10 +107,19 @@ function TestCMS:testAddSigners()
   assert(c2:add_signers(self.bob.cert, self.bob.key))
   assert(c2:add_signers(self.alice.cert, self.alice.key))
   assert(c2:final(self.msg, cms.flags.binary))
-  local signers = assert(c2:get_signers())
-  lu.assertEquals(#signers, 2)
   msg = assert(cms.verify(c2, { self.bob.cert, self.alice.cert }, self.castore))
   lu.assertEquals(msg, self.msg)
+
+  -- get_signers() goes through CMS_get0_signers(), which OpenSSL only defines
+  -- after a successful CMS_verify(): OpenSSL 4.1 added the `si->verify_result`
+  -- check to the implementation and now answers NULL before that, while <= 4.0
+  -- happened to return every cert handed to add_signers().  So the signers are
+  -- inspected only once the object has been verified, as upstream documents.
+  local signers = c2:get_signers()
+  lu.assertNotNil(signers)
+  lu.assertEquals(#signers, 2)
+  lu.assertEquals(signers[1], self.bob.cert)
+  lu.assertEquals(signers[2], self.alice.cert)
 end
 
 -- cms.sign accepts nil for the certs argument, see issue #411
