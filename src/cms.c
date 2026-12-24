@@ -786,7 +786,35 @@ openssl_cms_add_signers(lua_State *L)
 get signers from CMS structure
 @function get_signers
 @tparam cms cms object to get signers from
-@treturn table array of x509 certificates
+@treturn table array of x509 certificates, one per *verified* signer
+@treturn[2] nothing when OpenSSL has no signer to report, see below
+
+This is a thin wrapper over `CMS_get0_signers()`, so it inherits the upstream
+contract: it may only be called **after a successful cms.verify()**.  OpenSSL
+2xx-4.0 happened to return every certificate passed to add_signers()/cms.sign()
+as soon as it was set on the SignerInfo, but OpenSSL 4.1 added a
+`si->verify_result` check to `CMS_get0_signers()` (part of the
+`CMS_VERIFY_PARTIAL` work) and now answers NULL until verification has run --
+i.e. before cms.verify() this function returns no values at all, so
+`assert(c:get_signers())` fails with "bad argument #1 to 'assert' (value
+expected)" instead of an assertion message.
+
+Upstream motivation for the 4.1 change is `CMS_VERIFY_PARTIAL` (not exposed in
+cms.flags yet): when verify() succeeds with some signatures failed, only the
+certificates of the signatures that actually passed are listed.
+
+Do not use this to ask "which signers did I add?": that is only reliably
+answerable after cms.verify().  To check that add_signers()/final() worked, run
+cms.verify() and inspect the result.
+
+@see openssl/cms.h:CMS_get0_signers
+@see openssl/cms.h:CMS_verify
+@usage
+local c = assert(cms.sign(nil, nil, nil, {}, cms.flags.stream + cms.flags.partial))
+c:add_signers(cert, pkey)
+c:final('hello world')
+cms.verify(c, { cert }, store)     -- must come first
+local signers = c:get_signers()    -- now the verified signer certificates
 */
 static int
 openssl_cms_get_signers(lua_State *L)
