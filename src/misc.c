@@ -18,6 +18,7 @@ formatting, and common operations.
 */
 #include "openssl.h"
 #include "private.h"
+#include <ctype.h>
 const char *format[] = { "auto", "der", "pem", "smime", NULL };
 
 BIO *
@@ -539,6 +540,9 @@ hex2bin(const char *src, unsigned char *dst, int len)
   for (i = 0; i < len; i += 2) {
     unsigned char h = src[i];
     unsigned char l = src[i + 1];
+    if (isxdigit(h) == 0 || isxdigit(l) ==0)
+      return 0;
+
     dst[i / 2] = bin[h] << 4 | bin[l];
   }
   return i / 2;
