@@ -65,7 +65,7 @@ typedef enum
 
 /***
 create a new SSL context object
-@function new
+@function ctx_new
 @tparam[opt="TLS"] string method SSL/TLS protocol method ("TLS", "SSLv23", "TLSv1", "TLSv1_1", "TLSv1_2", etc.)
 @treturn openssl.ssl_ctx SSL context object
 */
@@ -181,7 +181,14 @@ openssl_ssl_ctx_new(lua_State *L)
 #else
   if (!SSL_CTX_set_cipher_list(ctx, ciphers))
 #endif
+  {
+    /* luaL_argerror() longjmps: anything allocated above has to go first,
+     * or a ctx_new("TLS", <bogus>) inside pcall() leaks the whole SSL_CTX
+     * (and the cipher list it built) to the end of the process.  The ctx is
+     * not reachable from Lua yet, so nothing else can free it. */
+    SSL_CTX_free(ctx);
     luaL_argerror(L, 2, "Error to set cipher list");
+  }
 
   PUSH_OBJECT(ctx, "openssl.ssl_ctx");
   SSL_CTX_set_app_data(ctx, openssl_mainthread(L));
@@ -664,8 +671,12 @@ openssl_ssl_ctx_cert_store(lua_State *L)
     return 0;
   }
 #else
-  luaL_error(L, "NYI, openssl below 1.0.2 not fully support this feature");
-  return 0;
+  /* This branch is chosen at **compile time**: SSL_CTX_get_cert_store does not
+   * exist before 1.0.2. Do not hardcode a version number in the message; report
+   * both the build-time and the runtime version so it is obvious whether the
+   * library is too old or the module was built against the wrong library. */
+  return luaL_error(L, "cert_store requires OpenSSL >= 1.0.2 (built against %s, running %s)",
+                    OPENSSL_VERSION_TEXT, ossl_rt_version_text());
 #endif
 }
 
@@ -820,12 +831,12 @@ openssl_ssl_ctx_new_bio(lua_State *L)
 }
 
 /***
-get verify depth when cert chain veirition
+get verify depth when cert chain verification
 @function verify_depth
 @treturn number depth
 */
 /***
-set verify depth when cert chain veirition
+set verify depth when cert chain verification
 @function verify_depth
 @tparam number depth
 @treturn number depth
@@ -1328,7 +1339,11 @@ openssl_ssl_ctx_set_tmp(lua_State *L)
         BN_set_word(e, RSA_F4);
         ret = RSA_generate_key_ex(rsa, 2048, e, NULL);
         BN_free(e);
-        if (ret != 0) {
+        /* RSA_generate_key_ex() returns 1 on success, like the dh/ecdh branches
+         * next to this one.  `ret != 0` threw away every key it had just made,
+         * so ctx:set_tmp() without a key file errored out on OpenSSL 1.0.x --
+         * and test/sslctx.lua calls exactly that. */
+        if (ret != 1) {
           RSA_free(rsa);
           rsa = NULL;
         }
@@ -1510,7 +1525,7 @@ openssl_get_session(SSL *ssl, CONSTIFY_OPENSSL unsigned char *id, int idlen, int
     *do_copy = 1;
   } else if (lua_type(L, -1) != LUA_TNIL) {
     fprintf(stderr,
-            "get session callback return unaccpet value: (type=%s)%s\n",
+            "get session callback return unaccepted value: (type=%s)%s\n",
             luaL_typename(L, -1),
             lua_tostring(L, -1));
   }
@@ -1587,7 +1602,7 @@ openssl_ssl_ctx_flush_sessions(lua_State *L)
 
 /***
 set ssl session
-@function sessions
+@function session
 @treturn various return value
 */
 static int
@@ -2007,7 +2022,7 @@ peek or write) return nil or false when fail or error.
 When nil returned, it followed by 'ssl' or 'syscall', means SSL layer or
 system layer error. When false returned, it followed by number 0,
 'want_read','want_write','want_x509_lookup','want_connect','want_accept'.
-Numnber 0 means SSL connection closed, others means you should do some
+Number 0 means SSL connection closed, others means you should do some
 SSL operation.
 @type ssl
 */
@@ -2420,7 +2435,7 @@ openssl_ssl_accept(lua_State *L)
 do ssl client connect
 @function connect
 @treturn boolean true for success
-@treturn string fail reasion
+@treturn string fail reason
 */
 static int
 openssl_ssl_connect(lua_State *L)
@@ -2511,7 +2526,7 @@ openssl_ssl_write(lua_State *L)
 do ssl handshake, support both server and client side
 @function handshake
 @treturn boolean true for success
-@treturn string fail reasion
+@treturn string fail reason
 */
 static int
 openssl_ssl_do_handshake(lua_State *L)
@@ -2525,7 +2540,7 @@ openssl_ssl_do_handshake(lua_State *L)
 do ssl renegotiate
 @function renegotiate
 @treturn boolean true for success
-@treturn string fail reasion
+@treturn string fail reason
 */
 static int
 openssl_ssl_renegotiate(lua_State *L)
@@ -2552,13 +2567,13 @@ openssl_ssl_renegotiate_abbreviated(lua_State *L)
 get ssl renegotiate_pending
 @function renegotiate_pending
 @treturn boolean true for success
-@treturn string fail reasion
+@treturn string fail reason
 */
 /***
 do ssl renegotiate_pending
 @function renegotiate_pending
 @treturn boolean true for success
-@treturn string fail reasion
+@treturn string fail reason
 */
 static int
 openssl_ssl_renegotiate_pending(lua_State *L)
@@ -2569,17 +2584,17 @@ openssl_ssl_renegotiate_pending(lua_State *L)
 }
 
 /***
-shutdown ssl connection with quite or noquite mode
+shutdown ssl connection with quiet or noquiet mode
 @function shutdown
 @tparam boolean mode
-@treturn boolean if mode is true, return true or false for quite
+@treturn boolean if mode is true, return true or false for quiet
 @treturn string if mode is false, return 'read' or 'write' for shutdown direction
 */
 
 /***
 shutdown SSL connection
 @function shutdown
-@tparam[opt] string mode optional mode: 'read', 'write', 'quite', 'noquite'
+@tparam[opt] string mode optional mode: 'read', 'write', 'quiet', 'noquiet'
 @treturn[1] boolean true for success when called without mode
 @treturn[2] number shutdown result when called with mode
 @treturn[3] nil when error occurs
@@ -2620,7 +2635,7 @@ openssl_ssl_shutdown(lua_State *L)
     }
     return 1;
   } else
-    luaL_argerror(L, 2, "should be boolean or string[read|write|quiet|noquite]");
+    luaL_argerror(L, 2, "should be boolean or string[read|write|quiet|noquiet]");
 
   return 0;
 };
@@ -2678,7 +2693,7 @@ openssl_ssl_dup(lua_State *L)
 }
 
 /***
-get ssl session resused
+get ssl session reused
 @function session_reused
 @treturn boolean success status
 */
@@ -2730,7 +2745,7 @@ get ssl_ctx associate with current ssl
 set ssl_ctx associate to current ssl
 @function ctx
 @tparam openssl.ssl_ctx ctx
-@treturn openssl.ssl_ctx orgine ssl_ctx object
+@treturn openssl.ssl_ctx original ssl_ctx object
 */
 static int
 openssl_ssl_ctx(lua_State *L)
@@ -2754,7 +2769,7 @@ get ssl session
 /***
 set ssl session
 @function session
-@tparam string|ssl_session sesion
+@tparam string|ssl_session session
  reuse session would speed up ssl handshake
 @treturn boolean result
 */

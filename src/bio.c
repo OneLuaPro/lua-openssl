@@ -524,15 +524,42 @@ static int openssl_bio_flush(lua_State *L)
 
 /***
 free BIO object and associated resources
+
+Freeing never waits for the peer.  BIO_free() of an SSL filter BIO runs an
+implicit SSL_shutdown() inside the BIO method (every OpenSSL generation does
+this unless the SSL is still in a handshake), and on a blocking socket that
+waits for the peer's close_notify -- forever when the peer has already gone or
+does not intend to send one (the DTLS suite deadlocked on exactly this under
+LibreSSL, ROADMAP R-17).  The implicit shutdown is therefore disabled before
+the BIO is released, so free() and the garbage collector always return.
+
+Call `bio:shutdown()` first if a close_notify has to be sent; that path is not
+touched.
 @function free
 @tparam[opt=false] boolean free_all if true, free entire BIO chain; if false, free only this BIO
 @treturn number always returns 0
+@see openssl/bio.h:BIO_free
+@see openssl/ssl.h:SSL_set_quiet_shutdown
+@usage
+  bio:shutdown()   -- send close_notify, waits for the peer as usual
+  bio:free(true)   -- release the chain, returns immediately
 */
 static int openssl_bio_free(lua_State *L)
 {
   int  flags;
   BIO *bio = CHECK_OBJECT(1, BIO, "openssl.bio");
   if (bio == NULL) return 0;
+
+  if (BIO_method_type(bio) & BIO_TYPE_SSL) {
+    SSL *ssl = NULL;
+
+    /* SSL_set_quiet_shutdown() makes the SSL_shutdown() that BIO_free()
+     * performs on our behalf return 1 without touching the socket.  The SSL
+     * object is released right afterwards, so nothing else is affected. */
+    if (BIO_get_ssl(bio, &ssl) == 1 && ssl != NULL) {
+      SSL_set_quiet_shutdown(ssl, 1);
+    }
+  }
 
   flags = lua_toboolean(L, 2);
   if (flags)
@@ -791,7 +818,7 @@ static int openssl_bio_shutdown(lua_State *L)
 }
 
 /***
-get ssl object assosited with bio object
+get ssl object associated with bio object
 @function ssl
 @treturn ssl
 */
@@ -814,7 +841,7 @@ static int openssl_bio_get_ssl(lua_State *L)
 /***
 do TCP or SSL connect
 @function connect
-@treturn booolean result true for success and others for fail
+@treturn boolean result true for success and others for fail
 */
 static int openssl_bio_connect(lua_State *L)
 {
@@ -1013,18 +1040,34 @@ BIO_info_callback(BIO *bio, int cmd, const char *argp, int argi, long argl, long
 
 /***
 set callback function of bio information
+
+Only built for OpenSSL < 1.1.0 and LibreSSL < 3.5: newer OpenSSL made the
+callback field of a BIO private and dropped the setter.
+
+The callback installed is the OpenSSL tracing callback, which writes to the
+callback argument of the BIO (stderr when none is set).  The Lua function is
+type-checked and then ignored -- the assignment itself cannot fail, so the
+return value is always true.
 @function set_callback
-@tparam function callback
-@treturn boolean result true for success, and others for fail
+@tparam function callback Lua function, accepted for the API shape; the
+OpenSSL tracing callback is installed instead
+@treturn boolean always true
+@see openssl/bio.h:BIO_set_info_callback
 */
 static int openssl_bio_set_callback(lua_State *L)
 {
   BIO *bio = CHECK_OBJECT(1, BIO, "openssl.bio");
-  int  ret;
   luaL_checktype(L, 2, LUA_TFUNCTION);
 
-  ret = BIO_set_info_callback(bio, BIO_info_callback);
-  return openssl_pushresult(L, ret);
+  /* BIO_set_info_callback() is not a function: it is a macro that assigns to
+   * ((BIO *)b)->callback and whose "value" is the assigned pointer.  Storing
+   * that in an int and handing it to openssl_pushresult() made this answer
+   * nil, "unsupported method" on the only versions that compile it
+   * (< 1.1.0, old LibreSSL) -- i.e. it never once returned true.
+   * There is nothing to fail here: the assignment always succeeds. */
+  BIO_set_info_callback(bio, BIO_info_callback);
+  lua_pushboolean(L, 1);
+  return 1;
 }
 #endif
 
@@ -1045,6 +1088,8 @@ static int openssl_bio_pending(lua_State *L)
 
 /***
 close bio
+
+Alias of free(): releases the BIO and never waits for the peer, see `free`.
 @function close
 @tparam[opt=false] boolean free_all if true, free entire BIO chain; if false, free only this BIO
 @treturn number always returns 0

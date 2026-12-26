@@ -31,29 +31,27 @@ sign_verify_init_ctx(lua_State *L, EVP_PKEY *pkey,
                      EVP_MD_CTX **out_ctx, const EVP_MD **out_md,
                      int is_sign)
 {
-  const char   *md_alg;
   const EVP_MD *md;
   EVP_MD_CTX   *ctx;
+  EVP_PKEY_CTX *pctx = NULL;
   int           ret;
 
 #if defined(OPENSSL_SUPPORT_SM2)
   int           is_SM2 = 0;
-  EVP_PKEY_CTX *pctx = NULL;
-#endif
 
-  md_alg = "sha256";
-#if defined(OPENSSL_SUPPORT_SM2)
   is_SM2 = openssl_pkey_is_sm2(pkey);
-  if (is_SM2) md_alg = "sm3";
 #endif
 
-  /* For EdDSA keys (Ed25519, Ed448) and PQC signature algorithms (ML-DSA, etc.),
-   * allow NULL digest as they use internal hash functions.
-   * Uses shared helper evp_pkey_needs_null_digest() defined in core.c. */
+  /* EdDSA and the PQC signature algorithms hash internally, and for them the
+   * digest argument is *ignored* rather than refused -- the @tparam note
+   * below promises that, so do not route them through get_digest_for_pkey()
+   * (which would honour an explicit "sha256" and fail).  Everything else
+   * asks the key what it wants: SM3 for SM2, sha256 for RSA/EC.  Same helper
+   * as the X.509 signers in misc.c. */
   if (evp_pkey_needs_null_digest(pkey)) {
     md = NULL;
   } else {
-    md = get_digest(L, md_alg_idx, md_alg);
+    md = get_digest_for_pkey(L, md_alg_idx, "sha256", pkey);
   }
 
 #if defined(OPENSSL_SUPPORT_SM2)
@@ -67,32 +65,27 @@ sign_verify_init_ctx(lua_State *L, EVP_PKEY *pkey,
     return 0;
   }
 
-#if defined(OPENSSL_SUPPORT_SM2)
-  if (is_SM2) {
-    size_t idlen = 0;
-    const char *userId = luaL_optlstring(L, userid_idx, SM2_DEFAULT_USERID, &idlen);
-    pctx = EVP_PKEY_CTX_new(pkey, NULL);
-    if (pctx) {
-      EVP_PKEY_CTX_set1_id(pctx, userId, idlen);
-      EVP_MD_CTX_set_pkey_ctx(ctx, pctx);
-    }
-  }
-#endif
-
   if (is_sign) {
-    ret = EVP_DigestSignInit(ctx, NULL, md, NULL, pkey);
+    ret = EVP_DigestSignInit(ctx, &pctx, md, NULL, pkey);
   } else {
-    ret = EVP_DigestVerifyInit(ctx, NULL, md, NULL, pkey);
+    ret = EVP_DigestVerifyInit(ctx, &pctx, md, NULL, pkey);
   }
 
   if (ret != 1) {
     EVP_MD_CTX_free(ctx);
-#if defined(OPENSSL_SUPPORT_SM2)
-    if (pctx) EVP_PKEY_CTX_free(pctx);
-#endif
     openssl_pushresult(L, ret);
     return 0;
   }
+
+#if defined(OPENSSL_SUPPORT_SM2)
+  /* EVP_DigestSignInit/VerifyInit own pctx; setting the SM2 user id after
+   * initialization is the documented order. */
+  if (is_SM2 && pctx) {
+    size_t idlen = 0;
+    const char *userId = luaL_optlstring(L, userid_idx, SM2_DEFAULT_USERID, &idlen);
+    EVP_PKEY_CTX_set1_id(pctx, userId, idlen);
+  }
+#endif
 
   *out_ctx = ctx;
   *out_md = md;
@@ -110,7 +103,15 @@ sign_verify_init_ctx(lua_State *L, EVP_PKEY *pkey,
  * @treturn string signed message
  * @treturn[2] nil
  * @treturn[2] string error message
+ *
+ * Where the digest is NULL the one-shot `EVP_DigestSign()` is used, so the whole
+ * message is handed to OpenSSL at once (OpenSSL 1.1.1 and newer); the
+ * ML-DSA/Falcon/SLH-DSA and EdDSA signatures come from that call.  Everything
+ * else goes through Update/Final.  The signature length is whatever the
+ * algorithm produces: 64 for Ed25519, 2420 for ML-DSA-44, 3309 for ML-DSA-65,
+ * 7856 for SLH-DSA-SHA2-128S -- the same number parse().size reports.
  * @see evp_pkey_needs_null_digest
+ * @see pkey.pqc_names
  */
 int
 openssl_sign(lua_State *L)
@@ -189,7 +190,12 @@ openssl_sign(lua_State *L)
  * @treturn boolean true for pass verify
  * @treturn[2] nil
  * @treturn[2] string error message
+ *
+ * A wrong signature is not an error: it answers false, with nothing raised.
+ * The nil, message pair is reserved for a context that could not be set up
+ * at all (unknown algorithm name, unusable key).
  * @see evp_pkey_needs_null_digest
+ * @see pkey.pqc_names
  */
 int
 openssl_verify(lua_State *L)

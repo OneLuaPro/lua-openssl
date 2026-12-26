@@ -8,7 +8,10 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        openssl_version: [openssl-1.0.2u, openssl-1.1.1w, openssl-3.0.22, openssl-3.5.8]
+        # tongsuo-8.5.0 joined in M4 (ROADMAP R-09): without it the SM2/SM3/SM4
+        # paths were 0% covered by definition -- no stock OpenSSL runs them the
+        # way Tongsuo configures them, and setup_ssl.sh already knows the name.
+        openssl_version: [openssl-1.0.2u, openssl-1.1.1w, openssl-3.0.22, openssl-3.5.8, tongsuo-8.5.0]
     env:
       COVERALLS_GIT_BRANCH: "${{ github.ref }}"
       COVERALLS_REPO_TOKEN: "${{ secrets.COVERALLS_TOKEN }}"
@@ -16,6 +19,8 @@ jobs:
       LUA: luajit2.1
       LUAROCKS: 3.13.0
       SSL: ${{ matrix.openssl_version }}
+      # setup_ssl.sh builds OpenSSL with no-shared for most versions
+      OPENSSL_STATIC: 1
       COVERALLS_PARALLEL: ON
       COVERALLS_SERVICE_NAME: github
       TRAVIS_JOB_ID: ${{ github.run_id }}
@@ -35,8 +40,8 @@ jobs:
         export PATH=$HOME/.usr/bin:$PATH
         $HOME/.usr/bin/luarocks install luv
         ln -s $HOME/.usr/lib/lua/5.1/luv.so
-        export PKG_CONFIG_PATH=$HOME/.usr/lib/pkgconfig
-        export LD_LIBRARY_PATH=$HOME/.usr/lib
+        export PKG_CONFIG_PATH=$HOME/.usr/lib64/pkgconfig:$HOME/.usr/lib/pkgconfig
+        export LD_LIBRARY_PATH=$HOME/.usr/lib64:$HOME/.usr/lib
         make coveralls
         coveralls -b . -i src --gcov-options '\-lp'
   finish:
@@ -96,6 +101,30 @@ jobs:
       run: sudo apt update && sudo apt install -y luajit libluajit-5.1-dev
     - name: Test
       run: make asan
+
+  Readme:
+    # The snippets in README.md must actually run.  This job deliberately uses
+    # the distro OpenSSL (3.x) instead of a built one: several examples rely on
+    # modern primitives (chacha20-poly1305, ED25519, X25519) that do not exist
+    # in 1.0.2, so executing them against a 1.0.2 build would be a false
+    # failure.  The old versions are still covered by `make check-readme-syntax`
+    # in ci.yml, which only parses the snippets.
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        submodules: recursive
+    # The distro luajit, exactly like the Valgrind and clang-asan jobs: the
+    # Makefile locates the Lua headers through `pkg-config luajit --cflags`,
+    # which only resolves once libluajit-5.1-dev is installed.  Building a
+    # private Lua under $HOME/.usr would additionally need PKG_CONFIG_PATH
+    # exported for make to see it.
+    - name: depends
+      run: sudo apt update && sudo apt install -y luajit libluajit-5.1-dev libssl-dev
+    - name: run
+      run: make check-readme
 
   clang-tsan:
     runs-on: ubuntu-latest

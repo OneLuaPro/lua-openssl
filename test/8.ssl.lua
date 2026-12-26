@@ -7,20 +7,24 @@ local bio, ssl = openssl.bio, openssl.ssl
 local unpack = table.unpack or unpack
 
 if not ok then
+  -- Keep the reason: without it the whole uv block below vanishes silently and
+  -- the suite still reports every case green (a broken package.cpath in an
+  -- earlier test file did exactly that -- the children could not require luv).
+  print("skip SSL, bacause luv not avalible: " .. tostring(uv))
   uv = nil
-  print("skip SSL, bacause luv not avalible")
 end
 
 TestSSL = {}
 local LUA
 if arg then
+  -- arg[-1] is the interpreter itself. Take just that, no print: any extra
+  -- line in the TAP output is picked up as part of the test results.
   local i = 0
   repeat
     LUA = arg[i]
-    print(i, LUA)
     i = i - 1
   until not arg[i]
-  assert(LUA)
+  assert(LUA, "cannot determine the interpreter path, arg[-1] is empty")
 end
 
 if uv then
@@ -44,8 +48,18 @@ if uv then
     assert(ssl.alert_type(3) == "U")
     assert(ssl.alert_type(3, true) == "unknown")
 
-    local list = { 10, 20, 21, 22, 30, 40, 50, 60, 70, 80, 90, 100 }
-    for _, i in pairs(list) do
+    -- Alert codes every TLS implementation describes.
+    local list = { 10, 20, 22, 30, 40, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51,
+      70, 71, 80, 90, 100 }
+    if not helper.libressl then
+      -- 21 (decryption_failed), 41 (no_certificate) and 60 (export_restriction)
+      -- are SSLv3/TLS1.0 leftovers: OpenSSL still carries descriptions for them,
+      -- LibreSSL dropped both the codes and the strings.  Checking them only
+      -- where they exist tests the binding instead of upstream tables.
+      list[#list + 1], list[#list + 1], list[#list + 1] = 21, 41, 60
+    end
+
+    for _, i in ipairs(list) do
       assert(ssl.alert_desc(i) ~= "U", i)
       assert(ssl.alert_desc(i, true) ~= "unknown", i)
     end
@@ -53,7 +67,7 @@ if uv then
 
   function TestSSL:testUV_1SSL()
     local port = math.random(8000, 9000)
-    helper.spawn(LUA, { "8.ssl_s.lua", "127.0.0.1", port }, "accpeting...", function()
+    helper.spawn(LUA, { "8.ssl_s.lua", "127.0.0.1", port }, "accepting...", function()
       print("started")
       helper.spawn(LUA, { "8.ssl_c.lua", "127.0.0.1", port })
     end)
@@ -62,7 +76,7 @@ if uv then
 
   function TestSSL:testUV_2BIO()
     local port = math.random(8000, 9000)
-    helper.spawn(LUA, { "8.bio_s.lua", "127.0.0.1", port }, "accpeting...", function()
+    helper.spawn(LUA, { "8.bio_s.lua", "127.0.0.1", port }, "accepting...", function()
       print("started")
       helper.spawn(LUA, { "8.bio_c.lua", "127.0.0.1", port })
     end)
@@ -71,7 +85,7 @@ if uv then
 
   function TestSSL:testUV_3SSLCBIO()
     local port = math.random(8000, 9000)
-    helper.spawn(LUA, { "8.bio_s.lua", "127.0.0.1", port }, "accpeting...", function()
+    helper.spawn(LUA, { "8.bio_s.lua", "127.0.0.1", port }, "accepting...", function()
       print("started")
       helper.spawn(LUA, { "8.ssl_c.lua", "127.0.0.1", port })
     end)
@@ -80,7 +94,7 @@ if uv then
 
   function TestSSL:testUV_4BIOCSSL()
     local port = math.random(8000, 9000)
-    helper.spawn(LUA, { "8.ssl_s.lua", "127.0.0.1", port }, "accpeting...", function()
+    helper.spawn(LUA, { "8.ssl_s.lua", "127.0.0.1", port }, "accepting...", function()
       print("started")
       helper.spawn(LUA, { "8.bio_c.lua", "127.0.0.1", port })
     end)
@@ -89,19 +103,26 @@ if uv then
 
   function TestSSL:testUV_SSL4UV()
     local port = math.random(8000, 9000)
-    helper.spawn(LUA, { "8.ssl_uv_s.lua", "127.0.0.1", port }, "accpeting...", function()
+    helper.spawn(LUA, { "8.ssl_uv_s.lua", "127.0.0.1", port }, "accepting...", function()
       print("started")
-      helper.spawn(LUA, { "8.bio_uv_c.lua", "127.0.0.1", port })
+      -- Was 8.bio_uv_c.lua, a file that has never existed: the case reported ok
+      -- anyway because the spawn happens inside a libuv callback, where the
+      -- failure is swallowed (ROADMAP R-13).
+      helper.spawn(LUA, { "8.ssl_uv_c.lua", "127.0.0.1", port })
     end)
     uv.run()
   end
 
   function TestSSL:testUV_DTLS()
-    if helper.opensslv:match("1.0.2") then
+    -- 1.0.2 and earlier lack the DTLS_method / DTLSv1_2 naming, skip them.
+    -- This used to be `helper.opensslv:match("1.0.2")`: string matching hits
+    -- false positives ("OpenSSL 3.0.2" contains "1.0.2") and never tells which
+    -- version is actually being compared.
+    if helper.before_1_1_0 then
       return
     end
     local port = math.random(8000, 9000)
-    helper.spawn(LUA, { "8.bio_dtls_s.lua", "127.0.0.1", port }, "accpeting...", function()
+    helper.spawn(LUA, { "8.bio_dtls_s.lua", "127.0.0.1", port }, "accepting...", function()
       print("started")
       helper.spawn(LUA, { "8.bio_dtls_c.lua", "127.0.0.1", port })
     end)
@@ -262,6 +283,74 @@ function TestSSL:testCTX()
     end
   end
   assert(num > 0)
+end
+
+local function verify_peer(server_ctx, store, callback)
+  local client_ctx = ssl.ctx_new(ssl.default .. "_client")
+  if store then
+    client_ctx:cert_store(store)
+  end
+  if callback then
+    client_ctx:verify_mode(ssl.peer, callback)
+  else
+    client_ctx:verify_mode(ssl.peer)
+  end
+
+  local server_bio, client_bio = bio.pair()
+  local server = assert(server_ctx:ssl(server_bio))
+  local client = assert(client_ctx:ssl(client_bio))
+  server:set_accept_state()
+  client:set_connect_state()
+
+  for _ = 1, 16 do
+    local client_ok, client_error = client:handshake()
+    if client_ok == nil then
+      return false, client_error, client
+    end
+    local server_ok, server_error = server:handshake()
+    assert(server_ok ~= nil, server_error)
+    if client_ok and server_ok then
+      return true, nil, client
+    end
+  end
+  error("TLS handshake did not complete")
+end
+
+function TestSSL:testPeerVerificationReports()
+  local cert, key = helper.sign({ { CN = "server" } })
+  local server_ctx = ssl.ctx_new(ssl.default .. "_server")
+  assert(server_ctx:use(key, cert))
+  local store = helper.get_ca():get_store()
+
+  local success, err, client = verify_peer(server_ctx, store)
+  assert(success, err)
+  local verified, reports = client:getpeerverification()
+  lu.assertTrue(verified)
+  lu.assertTrue(#reports > 0, "verified certificates should have reports")
+  for _, report in ipairs(reports) do
+    lu.assertTrue(report.preverify_ok)
+    lu.assertEquals(report.error, 0)
+    assert(report.current_cert)
+  end
+
+  local callbacks = 0
+  success, err, client = verify_peer(server_ctx, store, function(report)
+    callbacks = callbacks + 1
+    return report.preverify_ok
+  end)
+  assert(success, err)
+  verified, reports = client:getpeerverification()
+  lu.assertTrue(verified)
+  lu.assertTrue(callbacks > 0)
+  lu.assertEquals(#reports, callbacks)
+
+  success, err, client = verify_peer(server_ctx)
+  lu.assertFalse(success)
+  lu.assertEquals(err, "ssl")
+  verified, reports = client:getpeerverification()
+  lu.assertFalse(verified)
+  lu.assertTrue(#reports > 0)
+  lu.assertFalse(reports[#reports].preverify_ok)
 end
 
 function TestSSL:testSNI()

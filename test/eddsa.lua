@@ -27,7 +27,10 @@ function TestEdDSA:testEd25519KeyGen()
   assert(key:is_private())
   local info = key:parse()
   assert(info.type == "ED25519")
-  assert(info.bits == 256) -- Ed25519 reports 256 bits in OpenSSL
+  -- EVP_PKEY_bits() for an EdDSA key is a nominal number, not a key size, and
+  -- OpenSSL changed it: 3.x says 256, 1.1.1 says 253.  Both are "a 32-byte
+  -- Ed25519 key", and pinning one of them makes the other version red.
+  assert(info.bits == 256 or info.bits == 253, tostring(info.bits))
 end
 
 -- Test Ed25519 signature and verification
@@ -148,7 +151,8 @@ function TestEdDSA:testEd448KeyGen()
   assert(key:is_private())
   local info = key:parse()
   assert(info.type == "ED448")
-  assert(info.bits == 456) -- Ed448 reports 456 bits in OpenSSL
+  -- See the note at the top: 456 on 3.x, 448 on 1.1.1.
+  assert(info.bits == 456 or info.bits == 448, tostring(info.bits))
 end
 
 -- Test Ed448 signature and verification
@@ -281,4 +285,39 @@ function TestEdDSA:testEd25519MultipleSignatures()
   assert(not pkey.verify(key, messages[1], signatures[2]))
 end
 
-os.exit(lu.LuaUnit.run())
+
+-- X.509 with an EdDSA key.
+--
+-- Ed25519 hashes inside itself, so it has to be handed a NULL digest, not the
+-- sha256 the X.509 signers defaulted to.  req:sign(), req:to_x509() and
+-- cert:sign() failed for exactly the key pkey:sign() signed a bare message
+-- with.  Nothing here names a digest: the key chooses.
+function TestEdDSA:testEd25519Certificate()
+  if not pkey.ED25519 or helper.libressl then
+    lu.skip("Ed25519 not supported on this platform")
+  end
+
+  local ctx = assert(pkey.ctx_new("ED25519"))
+  local key = assert(ctx:keygen())
+  local x509 = openssl.x509
+
+  local req = assert(x509.req.new(x509.name.new({ { CN = "ed25519" } })))
+  req:public(key)
+  lu.assertTrue(req:sign(key), "an Ed25519 request must sign without a digest argument")
+  lu.assertTrue(req:verify(), "the request must verify under its own public key")
+
+  local cert, err = req:to_x509(key, 30)
+  lu.assertNotNil(cert, "Ed25519 certificate: " .. tostring(err))
+  lu.assertTrue(cert:verify(key), "the certificate must verify under the Ed25519 key")
+  lu.assertEquals(cert:parse(true).sig_alg:get():txt(), "ED25519",
+    "the certificate must carry the id-Ed25519 algorithm, not a digest one")
+end
+-- Standalone entry point kept for `lua eddsa.lua`, but only when this file is the
+-- script being run.  test/test.lua dofile()s it, and an unconditional
+-- os.exit(lu.LuaUnit.run()) here runs the suite on the spot and kills the
+-- process before the rest of the suites are even loaded.
+if arg and arg[0] and arg[0]:match("^eddsa%.lua$") then
+  os.exit(lu.LuaUnit.run())
+end
+
+return TestEdDSA

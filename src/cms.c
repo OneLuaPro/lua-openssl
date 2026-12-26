@@ -161,7 +161,7 @@ openssl_cms_new(lua_State *L)
 
 /***
 create cms object from string or bio object
-@function data_create
+@function data
 @tparam openssl.bio input
 @tparam[opt=0] number flags
 @treturn cms
@@ -228,7 +228,7 @@ openssl_cms_compress(lua_State *L)
 uncompress cms object
 @function uncompress
 @tparam cms cms
-@tparam[opt=nil] openssl.bio dcent default nil for normal, in the rare case where the compressed content is
+@tparam[opt=nil] openssl.bio dcont default nil for normal, in the rare case where the compressed content is
 detached.
 @tparam[opt=0] number flags
 @treturn string
@@ -300,7 +300,7 @@ openssl_cms_sign(lua_State *L)
 }
 
 /***
-verfiy signed cms object
+verify signed cms object
 @function verify
 @tparam cms signed
 @tparam stack_of_x509 signers
@@ -335,10 +335,10 @@ openssl_cms_verify(lua_State *L)
 }
 
 /***
-create enryptdata cms
+create encryptdata cms
 @function EncryptedData_encrypt
 @tparam bio|string input
-@tparam strig key
+@tparam string key
 @tparam[opt='des-ede3-cbc'] string|evp_cipher cipher_alg
 @tparam[opt=0] number flags
 @treturn cms object
@@ -474,9 +474,9 @@ memdup(const char *src, size_t len)
 }
 
 /***
-encrypt with recipt certs
+encrypt with receipt certs
 @function encrypt
-@tparam stack_of_x509 recipt certs
+@tparam stack_of_x509 receipt certs
 @tparam bio|string input
 @tparam[opt='des-ede3-cbc'] string|evp_cipher cipher_alg
 @tparam[opt=0] number flags
@@ -559,8 +559,8 @@ decrypt cms message
 @function decrypt
 @tparam cms message
 @tparam openssl.evp_pkey pkey
-@tparam openssl.x509 recipt
-@tparam[opt] openssl.bio dcount output object
+@tparam openssl.x509 receipt
+@tparam[opt] openssl.bio dcont output object
 @tparam[opt=0] number flags
 @tparam[opt=nil] table options may have key, keyid, password field,
   and values must be string type
@@ -771,9 +771,12 @@ openssl_cms_add_signers(lua_State *L)
   CMS_ContentInfo *cms = CHECK_OBJECT(1, CMS_ContentInfo, "openssl.cms");
   X509            *signer = CHECK_OBJECT(2, X509, "openssl.x509");
   EVP_PKEY        *pkey = CHECK_OBJECT(3, EVP_PKEY, "openssl.evp_pkey");
-  const EVP_MD    *sign_md = get_digest(L, 4, "sha256");
+  /* pkey picks the digest when md is omitted: SM3 for SM2, none for EdDSA /
+   * PQC signature algorithms */
+  const EVP_MD    *sign_md = get_digest_for_pkey(L, 4, "sha256", pkey);
   unsigned int     flags = luaL_optint(L, 5, 0);
 
+  ERR_clear_error();
   CMS_SignerInfo *si = CMS_add1_signer(cms, signer, pkey, sign_md, flags);
   if (si == NULL) {
     return openssl_pushresult(L, 0);
@@ -786,7 +789,35 @@ openssl_cms_add_signers(lua_State *L)
 get signers from CMS structure
 @function get_signers
 @tparam cms cms object to get signers from
-@treturn table array of x509 certificates
+@treturn table array of x509 certificates, one per *verified* signer
+@treturn[2] nothing when OpenSSL has no signer to report, see below
+
+This is a thin wrapper over `CMS_get0_signers()`, so it inherits the upstream
+contract: it may only be called **after a successful cms.verify()**.  OpenSSL
+2xx-4.0 happened to return every certificate passed to add_signers()/cms.sign()
+as soon as it was set on the SignerInfo, but OpenSSL 4.1 added a
+`si->verify_result` check to `CMS_get0_signers()` (part of the
+`CMS_VERIFY_PARTIAL` work) and now answers NULL until verification has run --
+i.e. before cms.verify() this function returns no values at all, so
+`assert(c:get_signers())` fails with "bad argument #1 to 'assert' (value
+expected)" instead of an assertion message.
+
+Upstream motivation for the 4.1 change is `CMS_VERIFY_PARTIAL` (not exposed in
+cms.flags yet): when verify() succeeds with some signatures failed, only the
+certificates of the signatures that actually passed are listed.
+
+Do not use this to ask "which signers did I add?": that is only reliably
+answerable after cms.verify().  To check that add_signers()/final() worked, run
+cms.verify() and inspect the result.
+
+@see openssl/cms.h:CMS_get0_signers
+@see openssl/cms.h:CMS_verify
+@usage
+local c = assert(cms.sign(nil, nil, nil, {}, cms.flags.stream + cms.flags.partial))
+c:add_signers(cert, pkey)
+c:final('hello world')
+cms.verify(c, { cert }, store)     -- must come first
+local signers = c:get_signers()    -- now the verified signer certificates
 */
 static int
 openssl_cms_get_signers(lua_State *L)

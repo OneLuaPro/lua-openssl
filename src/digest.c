@@ -61,13 +61,21 @@ get EVP_MD digest algorithm object
 This function retrieves a digest algorithm object by name, NID, or ASN1 object.
 The returned object can be used with digest.new() to create a digest context.
 
+Same contract as cipher.get(): nil plus a reason code ("absent" or "unknown")
+for a well-formed argument this build cannot resolve, and an argument error
+for an argument that is not an algorithm reference at all (ROADMAP R-07).
+
 @function get
 @tparam string|integer|openssl.asn1_object alg algorithm name, NID, or ASN1 object
 @treturn[1] openssl.evp_digest digest algorithm object
-@treturn[2] nil if algorithm not found
+@treturn[2] nil when the digest cannot be resolved
 @treturn[2] string error message
+@treturn[2] string reason code: "absent" when the object database knows the name
+  but this build has no implementation (--no-md4, unloaded provider), "unknown"
+  when the name/NID is not known at all
 @see digest.new
 @see digest.fetch
+@see openssl.features
 @usage
   local digest = require('openssl').digest
 
@@ -84,10 +92,7 @@ The returned object can be used with digest.new() to create a digest context.
 */
 static int openssl_digest_get(lua_State *L)
 {
-  const EVP_MD *md = get_digest(L, 1, NULL);
-
-  PUSH_OBJECT((void *)md, "openssl.evp_digest");
-  return 1;
+  return openssl_algorithm_get(L, 0);
 }
 
 #if (OPENSSL_VERSION_NUMBER >= 0x30000000L) && !defined(LIBRESSL_VERSION_NUMBER)
@@ -146,9 +151,10 @@ static int openssl_digest_fetch(lua_State *L)
 
   if (md != NULL) {
     PUSH_OBJECT(md, "openssl.evp_digest");
-    /* Mark this as a fetched object that needs to be freed */
-    lua_pushboolean(L, 1);
-    lua_rawsetp(L, LUA_REGISTRYINDEX, md);
+    /* One owning reference: this userdata's __gc drops exactly this one.
+     * A second fetch of the same digest returns the same EVP_MD with the
+     * refcount at 2, and both userdata must free -- see misc.c. */
+    openssl_shared_ref_up(L, md);
     return 1;
   }
 
@@ -189,16 +195,10 @@ static int openssl_digest_gc(lua_State *L)
 {
   EVP_MD *md = CHECK_OBJECT(1, EVP_MD, "openssl.evp_digest");
 
-  /* Check if this is a fetched object that needs to be freed */
-  lua_rawgetp(L, LUA_REGISTRYINDEX, md);
-  if (lua_toboolean(L, -1)) {
-    /* This is a fetched object, free it */
+  /* Only a userdata that came out of digest.fetch() holds a reference;
+   * digest.get() borrows the library's own object and must free nothing. */
+  if (openssl_shared_ref_down(L, md))
     EVP_MD_free(md);
-    /* Remove the marker */
-    lua_pushnil(L);
-    lua_rawsetp(L, LUA_REGISTRYINDEX, md);
-  }
-  lua_pop(L, 1);
 
   return 0;
 }
@@ -360,7 +360,7 @@ static int openssl_digest_digest(lua_State *L)
 }
 
 /***
-get infomation of evp_digest object
+get information of evp_digest object
 
 @function info
 @treturn table info keys include nid,name size,block_size,pkey_type,flags
@@ -381,7 +381,7 @@ static int openssl_digest_info(lua_State *L)
 
 /***
 initialize digest context with message digest
-@function init
+@function new
 @tparam openssl.evp_digest md message digest algorithm
 @tparam[opt] openssl.engine eng
 @treturn evp_digest_ctx ctx
@@ -428,7 +428,7 @@ openssl.evp_digest_ctx object
 */
 
 /***
-get infomation of evp_digest_ctx object
+get information of evp_digest_ctx object
 
 @function info
 @treturn table info keys include size,block_size,digest
@@ -533,7 +533,7 @@ static int openssl_digest_ctx_free(lua_State *L)
 }
 
 /***
-reset evp_diget_ctx to reuse
+reset evp_digest_ctx to reuse
 
 @function reset
 @treturn boolean true on success, false on failure

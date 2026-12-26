@@ -7,18 +7,34 @@ loaded, and used when the underlying OpenSSL 3.x has PQC provider support
 (e.g., OQS provider).
 
 Note: Most systems will not have PQC providers installed, so these tests
-are designed to gracefully skip when PQC is not available.
+are designed to gracefully skip when PQC is not available.  "Gracefully skip"
+means lu.skip(), not an early `return`: a file that returns before defining any
+class is invisible to luaunit, so it counts as neither a pass nor a skip and
+the runner silently reports a smaller test total.
 ]]
 
 local lu = require('luaunit')
 local openssl = require('openssl')
 local pkey = openssl.pkey
+local helper = require("helper")
 
--- Helper: check if we're on OpenSSL 3.x (not LibreSSL)
+-- Toggle the low bit of a byte without Lua 5.3's `~`.
+--
+-- The support matrix includes Lua 5.1, Lua 5.2 and LuaJIT builds whose parser
+-- has no bitwise operators, and there `~` is not a failing test but a *parse*
+-- error: dofile() throws, the run aborts at that point and every suite listed
+-- after it in test.lua never runs.  (LuaJIT's 2026 rolling build accepts the
+-- 5.3 operators, so a local luajit does not necessarily show it -- 2.sm.lua's
+-- `~` was invisible here for exactly that reason.)
+local function flip_low_bit(b)
+  return b % 2 == 0 and b + 1 or b - 1
+end
+
+-- Helper: check if we're on OpenSSL 3.x (not LibreSSL).  Goes through the
+-- structured info table from openssl.version(), never through string matching
+-- of the version text -- see the comment at the top of helper.lua.
 local function is_openssl3()
-  local _, _, ssl_ver = openssl.version()
-  local _, _, ssl_num = openssl.version(true)
-  return ssl_num >= 0x30000000 and not ssl_ver:match("LibreSSL"), ssl_num
+  return helper.info.is_3_plus, helper.info.num
 end
 
 -- Helper: check if a specific algorithm is available for key generation
@@ -29,17 +45,26 @@ local function is_alg_available(alg_name)
 end
 
 local function is_with_pqs()
-  local ok, V = is_openssl3()
-  if ok and V >= 0x30500000  then
+  if not is_openssl3() then
+    return false
+  end
+  -- OpenSSL 3.5+ ships ML-DSA / ML-KEM / SLH-DSA in the default provider
+  if helper.version_ge(3, 5, 0) then
     return true
   end
   if openssl.provider then
     return openssl.provider.load('oqsprovider')
   end
+  return false
 end
 
 if not is_with_pqs() then
-  print("  Skipping: Not OpenSSL 3.x or without oqsprovider")
+  -- Declare a single skipping test instead of returning silently: that keeps
+  -- the whole file visible in the count.
+  TestPQCGate = {}
+  function TestPQCGate:test_pqc_provider_available()
+    lu.skip("PQC tests need OpenSSL >= 3.5 or an oqsprovider that can be loaded")
+  end
   return
 end
 
@@ -75,13 +100,12 @@ end
 
 function TestPQCDetection:test_provider_module_available()
   -- Provider module should be available on OpenSSL 3.x
-  if is_openssl3() then
-    lu.assertNotNil(openssl.provider, "Provider module should exist on OpenSSL 3.x")
-    if openssl.provider and not openssl.provider._error then
-      print("  Provider module is functional")
-    end
-  else
-    print("  Skipping: Not OpenSSL 3.x")
+  if not is_openssl3() then
+    lu.skip("provider module requires OpenSSL 3.x")
+  end
+  lu.assertNotNil(openssl.provider, "Provider module should exist on OpenSSL 3.x")
+  if openssl.provider and not openssl.provider._error then
+    print("  Provider module is functional")
   end
 end
 
@@ -254,19 +278,65 @@ function TestPQCOperations:test_pqc_key_parse()
   lu.assertEquals(pub_info.bits, info.bits, "Public key bits should match")
 end
 
+-- A key read back from DER/PEM on 3.x is keymgmt data with no legacy ASN.1
+-- method: EVP_PKEY_id() answers -1 there, so every NID lookup comes back
+-- empty and parse().type used to be missing on exactly that copy while the
+-- generated key still reported a name.  Two things are checked: the name
+-- survives the round trip, and it is a real name rather than the OID short
+-- name "id-alg-ml-kem-768" that OBJ_nid2sn() gives for the ML-KEM NIDs
+-- (no release defines the EVP_PKEY_ML_KEM_* aliases the name table used to
+-- be keyed on, so a fresh ML-KEM key was named that way).
+function TestPQCOperations:test_parse_type_survives_round_trip()
+  local algs = { self.sig_alg, self.kem_alg }
+  local tested = 0
+
+  for _, alg in ipairs(algs) do
+    if alg then
+      tested = tested + 1
+      local key = pkey.new(alg)
+      lu.assertNotNil(key, "Should generate " .. alg .. " key")
+
+      local before = key:parse()
+      lu.assertNotNil(before.type, alg .. " key should report a type")
+      lu.assertNil(before.type:match("^id%-alg"),
+        alg .. " should be named by its algorithm name, not " .. before.type)
+
+      local pem = key:export("pem", false)
+      lu.assertNotNil(pem, "Should export " .. alg .. " private key")
+      local back = pkey.read(pem, true)
+      lu.assertNotNil(back, "Should read back " .. alg .. " private key")
+
+      local after = back:parse()
+      lu.assertNotNil(after.type, "Re-imported " .. alg .. " key should still report a type")
+      -- compare case-insensitively: a provider is free to spell its own
+      -- name in another case, the algorithm is the same
+      lu.assertEquals(after.type:lower(), before.type:lower(),
+        "type should survive an export/read round trip")
+
+      -- the reported name is one pkey.new() takes
+      local ok, made = pcall(pkey.new, before.type)
+      lu.assertTrue(ok and made ~= nil, "pkey.new('" .. tostring(before.type) .. "') should work")
+
+      print(string.format("  %s: parse().type = %s, same after round trip", alg, before.type))
+    end
+  end
+
+  if tested == 0 then
+    lu.skip("no PQC algorithm available to round-trip")
+  end
+end
+
 -- Test suite for provider-based PQC loading
 TestPQCProvider = {}
 
 function TestPQCProvider:test_load_oqs_provider()
   -- Try to load OQS provider if available
   if not is_openssl3() then
-    print("  Skipping: Requires OpenSSL 3.x")
-    return
+    lu.skip("loading a provider requires OpenSSL 3.x")
   end
 
   if not openssl.provider or openssl.provider._error then
-    print("  Skipping: Provider module not available")
-    return
+    lu.skip("provider module is not available in this build")
   end
 
   -- Try to load OQS provider (may not be installed)
@@ -287,7 +357,7 @@ function TestPQCProvider:test_load_oqs_provider()
     -- Clean up
     prov:unload()
   else
-    print("  OQS provider not available (install liboqs and OQS provider to test)")
+    lu.skip(string.format("oqsprovider not loadable (%s); install liboqs + oqsprovider to test this", tostring(err)))
   end
 end
 
@@ -354,29 +424,80 @@ function TestPQCKEM:test_kem_encapsulate_decapsulate()
   if not self.kem_alg then return end
 
   -- Generate KEM key pair
+  -- Generate KEM key pair
   local key = pkey.new(self.kem_alg)
   lu.assertNotNil(key, "Should generate key")
 
   local pub = pkey.get_public(key)
   lu.assertNotNil(pub, "Should get public key")
 
-  -- Encapsulate: create a shared secret with the public key
+  -- Encapsulate: create a shared secret with the public key.  On failure the C
   local ct, ss1 = pkey.encapsulate(pub)
-  if ct then
-    lu.assertTrue(#ct > 0, "Ciphertext should not be empty")
-    print(string.format("  %s encapsulate: ct=%d bytes, ss=%d bytes",
-      self.kem_alg, #ct, #ss1 or 0))
+  lu.assertNotNil(ct, string.format("%s encapsulate failed: %s",
+    self.kem_alg, tostring(ss1)))
+  lu.assertTrue(#ct > 0, "ciphertext should not be empty")
+  lu.assertIsString(ss1, "encapsulate must also return the shared secret")
+  -- FIPS 203 fixes the shared secret at 32 bytes for every ML-KEM parameter set
+  -- (same for the Kyber sets the OQS provider names).
+  lu.assertEquals(#ss1, 32, "shared secret should be 32 bytes")
+  print(string.format("  %s encapsulate: ct=%d bytes, ss=%d bytes",
+    self.kem_alg, #ct, #ss1))
 
-    -- Decapsulate: recover the shared secret with the private key
-    if ss1 and #ss1 > 0 then
-      local ss2 = pkey.decapsulate(key, ct)
-      lu.assertNotNil(ss2, "Should decapsulate shared secret")
-      lu.assertEquals(ss1, ss2, "Shared secrets should match")
-      print(string.format("  %s encapsulate/decapsulate round-trip passed", self.kem_alg))
-    end
-  else
-    print(string.format("  %s encapsulate not yet supported (KEM API may need provider update)", self.kem_alg))
-  end
+  -- Decapsulate: recover the shared secret with the private key
+  local ss2, decapsulate_error = pkey.decapsulate(key, ct)
+  lu.assertNotNil(ss2, "should decapsulate the shared secret: " .. tostring(decapsulate_error))
+  lu.assertEquals(ss1, ss2, "shared secrets should match")
+  print(string.format("  %s encapsulate/decapsulate round-trip passed", self.kem_alg))
+end
+
+-- Negative paths, both of them on purpose:
+--
+--  * a ciphertext of the wrong length has to fail cleanly (nil plus a message,
+--    no Lua error and no bogus secret);
+--  * a tampered ciphertext of the right length is *not* an error for ML-KEM: the
+--    standard prescribes implicit rejection, so a different secret comes back.
+--    What must hold is that it differs.
+function TestPQCKEM:test_kem_decapsulate_rejects_bad_ciphertext()
+  lu.assertNotNil(self.kem_alg, "Need at least one KEM algorithm available")
+  if not self.kem_alg then return end
+
+  local key = pkey.new(self.kem_alg)
+  local pub = pkey.get_public(key)
+  local ct, ss1 = pkey.encapsulate(pub)
+  lu.assertNotNil(ct, "encapsulate failed")
+  lu.assertNotNil(ss1)
+
+  local short, err = pkey.decapsulate(key, ct:sub(1, 8))
+  lu.assertNil(short, "a truncated ciphertext produced a shared secret")
+  lu.assertIsString(err)
+  lu.assertTrue(#err > 0, "the failure must carry a message")
+
+  local tampered = ct:sub(1, 1) .. string.char(flip_low_bit(ct:byte(2))) .. ct:sub(3)
+  local other = pkey.decapsulate(key, tampered)
+  lu.assertNotNil(other, "implicit rejection still returns a secret")
+  lu.assertNotEquals(other, ss1,
+    "a tampered ciphertext must not yield the original shared secret")
+  print(string.format("  %s bad-ciphertext handling passed", self.kem_alg))
+end
+
+-- The key kinds are checked: encapsulation takes the public half, decapsulation
+-- the private one.  Passing the wrong one reports a message rather than letting
+-- OpenSSL produce a secret the other side could not have computed.
+function TestPQCKEM:test_kem_wrong_key_kind()
+  lu.assertNotNil(self.kem_alg, "Need at least one KEM algorithm available")
+  if not self.kem_alg then return end
+
+  local key = pkey.new(self.kem_alg)
+  local pub = pkey.get_public(key)
+
+  local ct, err = pkey.encapsulate(key)
+  lu.assertNil(ct, "encapsulating to a private key must not succeed")
+  lu.assertIsString(err)
+
+  local ss
+  ss, err = pkey.decapsulate(pub, string.rep("\0", 32))
+  lu.assertNil(ss, "decapsulating with a public key must not succeed")
+  lu.assertIsString(err)
 end
 
 function TestPQCKEM:test_kem_key_export_import()
@@ -404,11 +525,135 @@ function TestPQCKEM:test_kem_key_export_import()
 
   -- Test with re-imported keys
   local ct, ss1 = pkey.encapsulate(pub2)
-  if ct and ss1 and #ss1 > 0 then
-    local ss2 = pkey.decapsulate(key2, ct)
-    lu.assertNotNil(ss2, "Should decapsulate with re-imported key")
-    lu.assertEquals(ss1, ss2, "Shared secrets should match after re-import")
-    print(string.format("  %s KEM export/import round-trip passed", self.kem_alg))
+  lu.assertNotNil(ct, string.format("%s encapsulate failed after re-import: %s",
+    self.kem_alg, tostring(ss1)))
+  lu.assertIsString(ss1, "encapsulate should return the shared secret")
+  lu.assertEquals(#ss1, 32, "shared secret should be 32 bytes")
+
+  local ss2, decapsulate_error = pkey.decapsulate(key2, ct)
+  lu.assertNotNil(ss2, "Should decapsulate with re-imported key: " .. tostring(decapsulate_error))
+  lu.assertEquals(ss1, ss2, "Shared secrets should match after re-import")
+  print(string.format("  %s KEM export/import round-trip passed", self.kem_alg))
+end
+
+--[[
+X.509 with a PQC key.
+
+A PQC signature algorithm hashes inside itself: EVP_DigestSignInit() wants a
+NULL EVP_MD, not SHA256.  Every X.509 signer used to hand it "sha256" anyway,
+so req:sign(), req:to_x509(), cert:sign() and crl:sign() all failed for an
+ML-DSA key -- with whatever the provider probes had left in the error queue
+("could not load the shared library") as the message -- while pkey:sign()
+signed a bare message with the very same key without complaint.
+
+These cases sign the whole X.509 family with the first PQC signature algorithm
+this build offers, and assert the failure mode of a digest the key refuses is
+still reported as a digest problem.
+]]
+TestPQCX509 = {}
+
+function TestPQCX509:setUp()
+  self.alg = nil
+  for _, alg in ipairs(PQC_ALGORITHMS) do
+    if is_alg_available(alg) then
+      local u = alg:upper()
+      if u:match("DILITHIUM") or u:match("ML%-DSA") or u:match("FALCON")
+         or u:match("SPHINCS") or u:match("SLH%-DSA") then
+        self.alg = alg
+        break
+      end
+    end
   end
 end
 
+function TestPQCX509:test_self_signed_certificate()
+  lu.assertNotNil(self.alg, "Need at least one PQC signature algorithm available")
+  if not self.alg then return end
+
+  local key = pkey.new(self.alg)
+  local req = openssl.x509.req.new(openssl.x509.name.new({ { CN = "pqc req" } }))
+  req:public(key)
+
+  -- no digest argument at all: the key decides, and it decides "none"
+  local ok, err = req:sign(key)
+  lu.assertTrue(ok, string.format("%s req:sign failed: %s", self.alg, tostring(err)))
+  lu.assertTrue(req:verify(), "the request must verify under its own public key")
+
+  local cert, cerr = req:to_x509(key, 30)
+  lu.assertNotNil(cert, string.format("%s req:to_x509 failed: %s", self.alg, tostring(cerr)))
+  lu.assertTrue(cert:verify(key), "the certificate must verify under the signing key")
+
+  -- and it survives export/import, i.e. the AlgorithmIdentifier is well formed
+  local back = openssl.x509.read(cert:export())
+  lu.assertNotNil(back, "the certificate must read back from PEM")
+  lu.assertTrue(back:verify(key), "the re-read certificate must verify")
+end
+
+function TestPQCX509:test_certificate_signed_by_pqc_ca()
+  lu.assertNotNil(self.alg, "Need at least one PQC signature algorithm available")
+  if not self.alg then return end
+
+  local cakey = pkey.new(self.alg)
+  local careq = openssl.x509.req.new(openssl.x509.name.new({ { CN = "pqc ca" } }))
+  careq:public(cakey)
+  lu.assertTrue(careq:sign(cakey))
+  local cacert = careq:to_x509(cakey, 30)
+  lu.assertNotNil(cacert, "the CA certificate must be produced")
+
+  -- a leaf, signed by that CA: X509_sign() rather than X509_REQ_sign()
+  local leafkey = pkey.new("ec", "prime256v1")
+  local csr = openssl.x509.req.new(openssl.x509.name.new({ { CN = "leaf" } }))
+  csr:public(leafkey)
+  lu.assertTrue(csr:sign(leafkey), "an ECDSA request is signed with sha256 as before")
+
+  local cert = csr:to_x509(leafkey, 30)
+  lu.assertNotNil(cert, "the leaf must be produced")
+  lu.assertTrue(cert:sign(cakey, cacert),
+    string.format("%s must be able to sign a certificate", self.alg))
+  lu.assertTrue(cert:verify(cakey), "the leaf must verify against the PQC CA key")
+end
+
+function TestPQCX509:test_crl_signed_by_pqc_key()
+  lu.assertNotNil(self.alg, "Need at least one PQC signature algorithm available")
+  if not self.alg then return end
+
+  local cakey = pkey.new(self.alg)
+  local careq = openssl.x509.req.new(openssl.x509.name.new({ { CN = "pqc crl ca" } }))
+  careq:public(cakey)
+  lu.assertTrue(careq:sign(cakey))
+  local cacert = careq:to_x509(cakey, 30)
+  lu.assertNotNil(cacert)
+
+  local crl, err = openssl.x509.crl.new({}, cacert, cakey)
+  lu.assertNotNil(crl, string.format("%s crl.new failed: %s", self.alg, tostring(err)))
+  lu.assertTrue(crl:verify(cakey), "the CRL must verify against the CA key")
+end
+
+function TestPQCX509:test_explicit_null_digest_is_accepted()
+  lu.assertNotNil(self.alg, "Need at least one PQC signature algorithm available")
+  if not self.alg then return end
+
+  local key = pkey.new(self.alg)
+  local req = openssl.x509.req.new(openssl.x509.name.new({ { CN = "null digest" } }))
+  req:public(key)
+  -- the spelling the OpenSSL command line uses has to be writable in Lua too
+  lu.assertTrue(req:sign(key, "NULL"), "md_alg = 'NULL' means no digest")
+end
+
+function TestPQCX509:test_refused_digest_reports_the_digest()
+  lu.assertNotNil(self.alg, "Need at least one PQC signature algorithm available")
+  if not self.alg then return end
+
+  local key = pkey.new(self.alg)
+  local req = openssl.x509.req.new(openssl.x509.name.new({ { CN = "wrong digest" } }))
+  req:public(key)
+
+  -- SHA256 is not a digest this key can use; the failure must say so.
+  local ok, err = req:sign(key, "sha256")
+  lu.assertNil(ok, "a digest the key refuses must not be reported as success")
+  lu.assertIsString(err)
+  lu.assertStrContains(err:lower(), "digest",
+    "the error must name the digest check, not a stale provider probe")
+  lu.assertNotStrContains(err, "shared library",
+    "module-load provider probes must not be reported as this failure")
+end

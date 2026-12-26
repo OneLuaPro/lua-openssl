@@ -1,13 +1,17 @@
 local lu = require("luaunit")
 local openssl = require("openssl")
+local helper = require("helper")
 
 TestParam = {}
 
 function TestParam:setUp()
-  -- Skip tests if not OpenSSL 3.0+
+  -- Skip tests if not OpenSSL 3.0+.
+  -- LibreSSL reports a version number above 3.0 (4.3 reads as 0x40003000) but
+  -- has no OSSL_PARAM API at all, so the version test alone would run these
+  -- cases against a module that does not exist.
   local _, _, version = openssl.version(true)
-  if version < 0x30000000 then
-    lu.skip("OpenSSL 3.0+ required for OSSL_PARAM tests")
+  if version < 0x30000000 or helper.libressl then
+    lu.skip("OpenSSL 3.0+ required for OSSL_PARAM tests (LibreSSL has no OSSL_PARAM)")
   end
 end
 
@@ -94,4 +98,12 @@ function TestParam:testRSACompatibilityMode()
   lu.assertNotNil(params2.e, "Reimported key should have e")
 end
 
-os.exit(lu.LuaUnit.run())
+-- Standalone entry point kept for `lua 2.param.lua`, but only when this file is the
+-- script being run.  test/test.lua dofile()s it, and an unconditional
+-- os.exit(lu.LuaUnit.run()) here runs the suite on the spot and kills the
+-- process before the rest of the suites are even loaded.
+if arg and arg[0] and arg[0]:match("^2%.param%.lua$") then
+  os.exit(lu.LuaUnit.run())
+end
+
+return TestParam

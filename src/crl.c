@@ -139,12 +139,7 @@ create_revoked(const BIGNUM *bn, time_t t, int reason)
   return revoked;
 }
 
-/***
-convert X509_REVOKED to lua table
-@function revoked2table
-@tparam userdata revoked X509_REVOKED object
-@treturn table table with revocation information
-*/
+/* Convert X509_REVOKED to a Lua table. */
 static int
 openssl_revoked2table(lua_State *L, X509_REVOKED *revoked)
 {
@@ -173,7 +168,8 @@ object.
 @tparam[opt] table revoked_list
 @tparam[opt] openssl.x509 cacert ca cert to sign x509_crl
 @tparam[opt] openssl.evp_pkey capkey private key to sign x509_crl
-@tparam[opt] string|evp_md md_alg
+@tparam[opt] string|evp_md md_alg digest to sign with; omitted, the key decides
+ ("sm3" for SM2, none for EdDSA / PQC signature algorithms)
 @tparam[opt=7*24*3600] number period to generate new crl
 @treturn openssl.x509_crl object
 -- @see openssl/x509.h:X509_CRL_
@@ -204,7 +200,7 @@ static int openssl_crl_new(lua_State *L)
   for (i = 1; ret == 1 && i <= n; i++) {
     if (i == 1) {
       luaL_argcheck(
-        L, lua_istable(L, 1), 1, "must be table contains rovked entry table{reason,time,sn}");
+        L, lua_istable(L, 1), 1, "must be table contains revoked entry table{reason,time,sn}");
       if (lua_rawlen(L, i) > 0) {
         int j, m;
         m = lua_rawlen(L, i);
@@ -240,7 +236,7 @@ static int openssl_crl_new(lua_State *L)
         L, X509_check_private_key(cacert, capkey) == 1, 3, "evp_pkey not match with x509 in #2");
     }
   }
-  md = get_digest(L, 4, "sha256");
+  md = get_digest_for_pkey(L, 4, "sha256", capkey);
   step = lua_isnone(L, 5) ? 7 * 24 * 3600 : luaL_checkint(L, 5);
 
   if (ret == 1) {
@@ -260,8 +256,17 @@ static int openssl_crl_new(lua_State *L)
     ASN1_TIME_free(ltm);
     ASN1_TIME_free(ntm);
   }
-  if (cacert && capkey && md) {
-    ret = (X509_CRL_sign(crl, capkey, md) == EVP_PKEY_size(capkey));
+  /* md == NULL is a real answer for an EdDSA or PQC signing key (they hash
+   * internally), so the digest must not gate the signing any more.
+   *
+   * X509_CRL_sign() returns the signature length, not 1: comparing it against
+   * EVP_PKEY_size() only held for the fixed-length algorithms (RSA, Ed25519)
+   * and rejected every EC/SM2 key, whose DER signature is 70-72 bytes for a
+   * 72-byte key.  crl:sign() has always treated any positive value as success. */
+  if (cacert && capkey) {
+    ERR_clear_error();
+    ret = X509_CRL_sign(crl, capkey, md);
+    if (ret > 0) ret = 1;
   }
   if (ret == 1) {
     PUSH_OBJECT(crl, "openssl.x509_crl");
@@ -608,14 +613,15 @@ sign x509_crl
 @function sign
 @tparam openssl.evp_pkey pkey private key to sign x509
 @tparam x509|x509_name cacert or cacert x509_name
-@tparam[opt='sha256WithRSAEncryption'] string|md_digest md_alg
+@tparam[opt] string|evp_digest md_alg digest to sign with; omitted, the key
+ decides ("sm3" for SM2, none for EdDSA / PQC signature algorithms)
 @treturn boolean result true for check pass
 */
 int openssl_crl_sign(lua_State *L)
 {
   X509_CRL     *crl = CHECK_OBJECT(1, X509_CRL, "openssl.x509_crl");
   EVP_PKEY     *key = CHECK_OBJECT(2, EVP_PKEY, "openssl.evp_pkey");
-  const EVP_MD *md = get_digest(L, 4, "sha256");
+  const EVP_MD *md = get_digest_for_pkey(L, 4, "sha256", key);
   int           ret = 1;
 
   luaL_argcheck(L,
@@ -641,7 +647,10 @@ int openssl_crl_sign(lua_State *L)
   }
   if (ret == 1) {
     ret = X509_CRL_sort(crl);
-    if (ret == 1) ret = X509_CRL_sign(crl, key, md);
+    if (ret == 1) {
+      ERR_clear_error();
+      ret = X509_CRL_sign(crl, key, md);
+    }
   }
   return openssl_pushresult(L, ret);
 }
@@ -689,7 +698,8 @@ make a delta x509_crl object
 @function diff
 @tparam openssl.x509_crl newer
 @tparam openssl.evp_pkey pkey
-@tparam[opt='sha256'] evp_md|string md_alg
+@tparam[opt] evp_md|string md_alg digest to sign the delta with; omitted, the
+ key decides ("sm3" for SM2, none for EdDSA / PQC signature algorithms)
 @tparam[opt=0] integer flags
 @treturn openssl.x509_crl delta result x509_crl object
 */
@@ -698,10 +708,11 @@ static int openssl_crl_diff(lua_State *L)
   X509_CRL     *crl = CHECK_OBJECT(1, X509_CRL, "openssl.x509_crl");
   X509_CRL     *newer = CHECK_OBJECT(2, X509_CRL, "openssl.x509_crl");
   EVP_PKEY     *pkey = CHECK_OBJECT(3, EVP_PKEY, "openssl.evp_pkey");
-  const EVP_MD *md = get_digest(L, 4, "sha256");
+  const EVP_MD *md = get_digest_for_pkey(L, 4, "sha256", pkey);
   unsigned int  flags = luaL_optinteger(L, 5, 0);
   X509_CRL     *diff;
 
+  ERR_clear_error();
   diff = X509_CRL_diff(crl, newer, pkey, md, flags);
   if (diff) {
     PUSH_OBJECT(diff, "openssl.x509_crl");
@@ -868,10 +879,10 @@ static int openssl_crl_count(lua_State *L)
 }
 
 /***
-get revoekd entry
+get revoked entry
 @function get
 @tparam number index
-@treturn table revoekd
+@treturn table revoked
 */
 static int openssl_crl_get(lua_State *L)
 {
@@ -996,7 +1007,7 @@ ASN1_GetTimeT(const ASN1_TIME *time)
 {
   struct tm   t;
   const unsigned char *str = ASN1_STRING_get0_data(time);
-  int type = ASN1_STRING_type(time);
+  int type = ASN1_STRING_type((ASN1_STRING *)time);
   size_t      i = 0;
 
   memset(&t, 0, sizeof(t));

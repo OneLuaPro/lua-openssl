@@ -19,12 +19,16 @@ jobs:
         os: [macos-15-intel, ubuntu-latest]
         luarocks_version: [3.13.0]
         lua_version: [luajit2.1, lua5.1, lua5.3, lua5.4, lua5.5]
+        # The first entry is the support floor declared in README.md ("Support
+        # floor") and enforced by the #error in src/private.h.
         openssl_version: [openssl-1.0.2u, openssl-1.1.1w, openssl-3.0.22, openssl-3.5.8, openssl-3.6.4, openssl-4.0.2]
     env:
       MACOSX_DEPLOYMENT_TARGET: 10.12
       LUAROCKS: ${{ matrix.luarocks_version }}
       LUA: ${{ matrix.lua_version }}
       SSL: ${{ matrix.openssl_version }}
+      # setup_ssl.sh builds OpenSSL with no-shared for most versions
+      OPENSSL_STATIC: 1
 
     steps:
     - uses: actions/checkout@v4
@@ -42,6 +46,14 @@ jobs:
     - name: Test
       run:
         PKG_CONFIG_PATH=$HOME/.usr/lib64/pkgconfig:$HOME/.usr/lib/pkgconfig PATH=$HOME/.usr/bin:$PATH LD_LIBRARY_PATH=$HOME/.usr/lib64:$HOME/.usr/lib make test
+
+    # Syntax-only: catches broken or truncated README snippets on every matrix
+    # entry.  Executing them here would be a false failure on 1.0.2/1.1.1,
+    # where chacha20-poly1305 / ED25519 / X25519 do not exist; the full
+    # execution runs in check.yml against the distro OpenSSL 3.x.
+    - name: Check README examples
+      run:
+        PATH=$HOME/.usr/bin:$PATH make check-readme-syntax
 
   build-msvc:
     runs-on: windows-latest

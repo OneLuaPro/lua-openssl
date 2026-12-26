@@ -57,8 +57,10 @@ object.
 @tparam[opt] stack_of_x509_extension extensions add to x509_req
 @tparam[opt] stack_of_x509_attribute attributes add to x509_req
 @tparam[opt] openssl.evp_pkey pkey private key sign the x509_req, and set as public key
-@tparam[opt='sha1WithRSAEncryption'] evp_digest|string md_alg,  only used when pkey exist, and
-should fellow pkey
+@tparam[opt] evp_digest|string md_alg digest to sign with, only used when pkey
+ exist.  Omitted, the key decides: "sha256" for RSA/EC, "sm3" for SM2, and no
+ digest at all for EdDSA and the PQC signature algorithms (ML-DSA, SLH-DSA,
+ Falcon), which hash internally.
 @treturn openssl.x509_req certificate sign request object
 -- @see openssl/x509.h:X509_REQ_
 */
@@ -87,12 +89,13 @@ static int openssl_csr_new(lua_State *L)
       pkey = CHECK_OBJECT(i, EVP_PKEY, "openssl.evp_pkey");
 
       if (i == n - 1)
-        md = get_digest(L, n, NULL);
+        md = get_digest_for_pkey(L, n, "sha256", pkey);
       else
-        md = EVP_get_digestbyname("sha256");
+        md = openssl_pkey_default_digest(pkey, "sha256");
 
       ret = X509_REQ_set_pubkey(csr, pkey);
       if (ret == 1) {
+        ERR_clear_error();
         ret = X509_REQ_sign(csr, pkey, md);
         if (ret > 0) ret = 1;
       }
@@ -128,8 +131,8 @@ copy_extensions(X509 *x, X509_REQ *req, int override)
 
   for (i = 0; i < sk_X509_EXTENSION_num(exts); i++) {
     ext = sk_X509_EXTENSION_value(exts, i);
-    obj = X509_EXTENSION_get_object(ext);
-    idx = X509_get_ext_by_OBJ(x, obj, -1);
+    obj = X509_EXTENSION_get_object((X509_EXTENSION *)ext);
+    idx = X509_get_ext_by_OBJ(x, (ASN1_OBJECT *)obj, -1);
     /* Does extension exist? */
     if (idx != -1) {
       /* If normal copy don't override existing extension */
@@ -139,10 +142,10 @@ copy_extensions(X509 *x, X509_REQ *req, int override)
         tmpext = X509_get_ext(x, idx);
         X509_delete_ext(x, idx);
         X509_EXTENSION_free((X509_EXTENSION*)tmpext);
-        idx = X509_get_ext_by_OBJ(x, obj, -1);
+        idx = X509_get_ext_by_OBJ(x, (ASN1_OBJECT *)obj, -1);
       } while (idx != -1);
     }
-    if (!X509_add_ext(x, ext, -1)) goto end;
+    if (!X509_add_ext(x, (X509_EXTENSION *)ext, -1)) goto end;
   }
 
   ret = 1;
@@ -185,8 +188,8 @@ X509_REQ_to_X509_ex(X509_REQ *r, int days, EVP_PKEY *pkey, const EVP_MD *md, X50
   serial = NULL;
 
   xn = X509_REQ_get_subject_name(r);
-  if ((res = X509_set_subject_name(ret, xn)) != 1) goto err;
-  if ((res = X509_set_issuer_name(ret, xn)) != 1) goto err;
+  if ((res = X509_set_subject_name(ret, (X509_NAME *)xn)) != 1) goto err;
+  if ((res = X509_set_issuer_name(ret, (X509_NAME *)xn)) != 1) goto err;
 
   tm = time(NULL);
   notBefore = ASN1_TIME_adj(NULL, tm, 0, 0);
@@ -237,7 +240,8 @@ convert x509_req to x509 object and sign it
 @tparam openssl.x509_req csr
 @tparam openssl.evp_pkey prikey
 @tparam[opt=365] number days
-@tparam[opt='sha256'] evp_md|string md_alg default use sha256
+@tparam[opt='sha256'] evp_md|string md_alg digest to sign with; omitted, the key
+ decides ("sm3" for SM2, none for EdDSA / PQC signature algorithms)
 @treturn openssl.x509 object not signed
 */
 static int openssl_csr_to_x509(lua_State *L)
@@ -245,7 +249,7 @@ static int openssl_csr_to_x509(lua_State *L)
   X509_REQ     *csr = CHECK_OBJECT(1, X509_REQ, "openssl.x509_req");
   EVP_PKEY     *pkey = CHECK_OBJECT(2, EVP_PKEY, "openssl.evp_pkey");
   int           days = luaL_optint(L, 3, 365);
-  const EVP_MD *md = get_digest(L, 4, "sha256");
+  const EVP_MD *md = get_digest_for_pkey(L, 4, "sha256", pkey);
   X509         *cert = NULL;
   int           ret;
 
@@ -374,8 +378,9 @@ sign x509_req object
 
 @function sign
 @tparam openssl.evp_pkey pkey private key which to sign x509_req object
-@tparam number|string|evp_md md message digest alg used to sign
-@treturn boolean result true for suceess
+@tparam[opt] number|string|evp_md md message digest alg used to sign; omitted,
+ the key decides ("sm3" for SM2, none for EdDSA / PQC signature algorithms)
+@treturn boolean result true for success
 */
 static int openssl_csr_sign(lua_State *L)
 {
@@ -384,7 +389,7 @@ static int openssl_csr_sign(lua_State *L)
 
   if (auxiliar_getclassudata(L, "openssl.evp_pkey", 2)) {
     EVP_PKEY     *pkey = CHECK_OBJECT(2, EVP_PKEY, "openssl.evp_pkey");
-    const EVP_MD *md = get_digest(L, 3, "sha256");
+    const EVP_MD *md = get_digest_for_pkey(L, 3, "sha256", pkey);
     int           ret = 1;
 
     if (pubkey == NULL) {
@@ -393,7 +398,10 @@ static int openssl_csr_sign(lua_State *L)
       EVP_PKEY_free(pubkey);
     }
 
-    if (ret == 1) ret = X509_REQ_sign(csr, pkey, md);
+    if (ret == 1) {
+      ERR_clear_error();
+      ret = X509_REQ_sign(csr, pkey, md);
+    }
     return openssl_pushresult(L, ret);
   } else if (lua_isstring(L, 2)) {
     size_t           siglen;

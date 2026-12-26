@@ -58,8 +58,24 @@ The one-shot API (`EVP_DigestSign`/`EVP_DigestVerify`) is used for these algorit
 #### 1.5 Key Parsing (`src/pkey/core.c`)
 
 `openssl_pkey_parse()` now handles unknown key types (including PQC) with:
-- Fallback to `OBJ_nid2sn()`/`OBJ_nid2ln()` for type name
+- Type name via `pkey_type_name()`: NID first (what pre-3.0 has always done, and
+  what SM2 needs -- an SM2 key made through the EC keymgmt reports "EC" as its
+  keymgmt name), then the keymgmt name through `ossl_pkey_type_name()`
+  (`EVP_PKEY_get0_type_name()`, 3.0+ only) normalized back to this module's
+  spelling, then `OBJ_nid2sn()`/`OBJ_nid2ln()`
 - OpenSSL 3.x PARAM API extraction: `OSSL_PKEY_PARAM_ALGORITHM_ID`, `OSSL_PKEY_PARAM_PUB_KEY`, `OSSL_PKEY_PARAM_SECURITY_BITS`
+
+Why the keymgmt name matters: a key read back from DER/PEM is keymgmt data with
+no legacy ASN.1 method, so `EVP_PKEY_id()` answers -1 and every NID lookup comes
+back empty -- `parse().type` was simply missing on that copy while the generated
+key still reported a name.  Covered by `test_parse_type_survives_round_trip` in
+`test/9.pqc.lua` (fails without the fix).
+
+The ML-KEM rows of `standard_name2type[]` were keyed on `EVP_PKEY_KYBER*`, which
+**no** release defines (oqsprovider headers aside), so on a stock build they
+compiled out and a fresh ML-KEM key was named by `OBJ_nid2sn()` as
+"id-alg-ml-kem-768".  The `NID_ML_KEM_*` constants exist in `obj_mac.h` on 3.5,
+4.0 and Tongsuo, so the rows are now keyed on those too.
 
 #### 1.6 Key Reading (`src/pkey/read.c`)
 
@@ -139,10 +155,28 @@ The new PQC-related code paths lack proper LDoc documentation (`@tparam`/`@tretu
 - [x] Replace 30+ individual `#ifdef`/`if` comparisons with a data-driven `pqc_sig_nids[]` table
 - [x] Add `evp_pkey_is_pqc_sig()` declaration to `pkey.h` for reuse by other modules
 
-#### 2.2 Add LDoc Documentation
-- [ ] Document PQC-related code paths in `src/pkey/core.c`, `new.c`, `sign.c`, `read.c`
-- [ ] Add `@tparam`/`@treturn` annotations for new function behaviors
-- [ ] Document algorithm name mappings (old OQS vs standardized NIST names)
+#### 2.2 LDoc Documentation ✅ (Completed)
+- [x] Document PQC-related code paths in `src/pkey/core.c`, `new.c`, `sign.c`, `read.c`
+- [x] Add `@tparam`/`@treturn` annotations for new function behaviors
+- [x] Document algorithm name mappings (old OQS vs standardized NIST names)
+
+  Landed as: `@table pkey.pqc_names` in `core.c` is the one place the
+  algorithm names are listed -- one line per NID, both spellings on the same
+  line where both exist (ML-DSA-44 / DILITHIUM2), with what each build
+  actually provides and why a missing entry is not proof that a name fails
+  (pkey.new() asks OBJ_txt2nid() first).  The `pkey` module block gained the
+  PQC overview and a `@usage`; `bits`, `is_private`, `parse`, `export`,
+  `ctx_new`, `ctrl` and both `__gc` gained the annotations the analyzer asked
+  for; `new()`, `read()`, `sign()`, `verify()` gained the notes about the
+  generic readers, the one-shot `EVP_DigestSign()` path and the raised-vs-
+  returned error shapes.
+
+  The NIST names carry no `@tfield` tags: LDoc splits a field name at the
+  hyphen and emits 27 duplicate bogus fields for `ML-DSA-44`.  They are a
+  plain list in the description instead.
+
+  `luajit .github/shell/analyze_ldoc.lua src/pkey`: 100% coverage, 100%
+  comment validity, 0 issues (was 90.2% validity, 5 issues).
 
 #### 2.3 KEM API (Encapsulate/Decapsulate) ✅ (Completed)
 - [x] Add `pkey.encapsulate(key)` → `ciphertext, shared_secret`
@@ -178,6 +212,36 @@ The new PQC-related code paths lack proper LDoc documentation (`@tparam`/`@tretu
 - [ ] Research OpenSSL's composite/hybrid key API
 - [ ] Add support for X.509 certificates with composite keys
 - [ ] Add hybrid signature operations (e.g., ECDSA + ML-DSA)
+
+  Blocked upstream, not here: none of the libraries this binding targets has
+  composite/hybrid keys yet.  OpenSSL 3.5 and 4.0 ship ML-DSA/ML-KEM/SLH-DSA
+  but no composite signature algorithm (`openssl list -signature-algorithms`
+  has none), Tongsuo 8.5.0's object database has no composite OID, and its
+  "hybrid" support is TLS-layer key exchange only (the `X25519MLKEM768` /
+  `curveSM2MLKEM768` groups already reachable through
+  `ssl.ctx:set_pqc_hybrid_groups()`); the matching `mlx` keymgmt has no
+  encoder, so such a private key cannot even be written to PKCS#8.  There is
+  nothing to bind until an implementation exists -- when one does, it arrives
+  as an ordinary EVP_PKEY type and the X.509 path below needs no change.
+
+#### 3.4 X.509 with PQC keys ✅ (Completed)
+- [x] Certificate requests, certificates and CRLs signed with a PQC key
+  (ML-DSA, SLH-DSA, Falcon) and with EdDSA keys
+- [x] `get_digest_for_pkey()` / `openssl_pkey_default_digest()`: the signing
+  key picks the digest when the caller names none (none for the algorithms
+  that hash internally, SM3 for SM2, the old default otherwise); an explicit
+  `md_alg` still wins, including the literal `"NULL"` / `"none"`
+- [x] `x509:sign`, `x509_req:new` / `:sign` / `:to_x509`, `x509_crl:new` /
+  `:sign` / `:diff`, `cms:add_signers` all go through the same helper
+- [x] `x509_crl.new()` no longer compares the signature length against
+  `EVP_PKEY_size()`, which rejected every EC and SM2 key
+- [x] Provider probes at module load no longer leave "could not load the
+  shared library" at the head of the error queue
+- [x] Tests: `test/9.pqc.lua` (TestPQCX509), `test/2.sm.lua`
+  (TestSM2X509), `test/eddsa.lua` (Ed25519 certificate),
+  `test/5.x509_crl.lua` (EC-signed CRL)
+
+  Composite/hybrid key certificates are **not** covered -- see 3.2 above.
 
 #### 3.3 Performance Optimization
 - [ ] Benchmark PQC key generation, signing, and verification
@@ -266,6 +330,7 @@ The next priorities are:
 2. **Add KEM API** for ML-KEM encapsulate/decapsulate operations ✅ (Completed)
 3. **Integrate with TLS** for PQC signature algorithms and hybrid key exchange ✅ (Completed)
 4. **Provider Management** - auto-load PQC providers, query API ✅ (Completed)
-5. **Document** the PQC capabilities with proper LDoc and usage guides
+5. **Document** the PQC capabilities with proper LDoc and usage guides — LDoc side
+   done in 2.2 (✅); a standalone usage guide is still Phase 4.1
 
 This positions lua-openssl as a practical tool for experimenting with and deploying post-quantum cryptography in Lua-based applications, while maintaining full backward compatibility with existing systems.

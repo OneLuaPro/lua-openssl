@@ -924,3 +924,84 @@ function TestKDF:testARGON2DifferentKeySizes()
     assert(#key == size, "Key size should match requested size")
   end
 end
+
+-- ctx:set_params / ctx:gettable_params had no caller in the suite at all.
+-- Together with 8.ssl_pqc.lua these are the last two kdf_ctx entry points that
+-- were never exercised.
+function TestKDF:testKDFCTXParams()
+  if not kdf.fetch then
+    return
+  end
+
+  local hkdf = kdf.fetch("HKDF")
+  assert(hkdf)
+  local ctx = assert(hkdf:new())
+
+  -- settable_params: names only, no values yet
+  local settable = ctx:settable_params()
+  lu.assertIsTable(settable)
+  lu.assertTrue(#settable > 0, "HKDF should expose settable params")
+  for _, p in ipairs(settable) do
+    lu.assertIsString(p.name)
+    lu.assertIsNumber(p.data_type)
+  end
+
+  -- gettable_params: what the ctx can report back
+  local gettable = ctx:gettable_params()
+  lu.assertIsTable(gettable)
+  lu.assertTrue(#gettable > 0, "HKDF should expose gettable params")
+  for _, p in ipairs(gettable) do
+    lu.assertIsString(p.name)
+    lu.assertIsNumber(p.data_type)
+  end
+
+  -- set_params on real HKDF parameters must report success
+  lu.assertTrue(ctx:set_params({ { name = "digest", data = "SHA2-256" } }))
+  lu.assertTrue(ctx:set_params({ { name = "mode", data = "EXTRACT_AND_EXPAND" } }))
+  lu.assertTrue(ctx:set_params({ { name = "salt", data = "NaCl" } }))
+  lu.assertTrue(ctx:set_params({ { name = "iter", data = 5 } }))
+
+  -- ... and the derivation must then be reproducible: setting the same params
+  -- again on a fresh ctx has to yield the same bytes.
+  local key = ctx:derive({ { name = "key", data = "password" } })
+  lu.assertIsString(key)
+  lu.assertTrue(#key > 0)
+
+  local ctx2 = assert(hkdf:new())
+  ctx2:set_params({ { name = "digest", data = "SHA2-256" } })
+  ctx2:set_params({ { name = "mode", data = "EXTRACT_AND_EXPAND" } })
+  ctx2:set_params({ { name = "salt", data = "NaCl" } })
+  ctx2:set_params({ { name = "iter", data = 5 } })
+  lu.assertEquals(ctx2:derive({ { name = "key", data = "password" } }), key)
+
+  -- get_params needs a name *and* a data placeholder: the placeholder is the
+  -- buffer OpenSSL writes into.  Without one nothing is constructed and an empty
+  -- table comes back -- documented, and pinned here so a change is noticed.
+  local got = ctx:get_params({ { name = "size", data = 0 } })
+  lu.assertIsTable(got)
+  lu.assertEquals(#got, 1)
+  lu.assertEquals(got[1].name, "size")
+
+  -- The value is the number OpenSSL wrote, not the address of the buffer it
+  -- wrote into (ROADMAP R-12: openssl_pushparams pushed (lua_Integer)p->data).
+  -- HKDF answers SIZE_MAX for "size", i.e. "output length is not bounded",
+  -- which arrives as -1 in a signed lua_Integer.
+  lu.assertIsNumber(got[1].data)
+  lu.assertEquals(got[1].data, -1,
+    "HKDF reports an unbounded output size as SIZE_MAX")
+
+  lu.assertIsTable(ctx:get_params({ { name = "size" } }))
+
+  -- A parameter name outside the known tables is an error now: it used to be
+  -- dropped with a note on stderr, the list reached OpenSSL empty and the call
+  -- reported success, so a typo was silent (ROADMAP R-12).
+  local bogus, err = ctx:set_params({ { name = "no-such-kdf-param", data = 1 } })
+  lu.assertNil(bogus, "set_params() accepted an unknown parameter name")
+  lu.assertIsString(err)
+  lu.assertTrue(err:match("no%-such%-kdf%-param") ~= nil,
+    "the error should name the parameter: " .. tostring(err))
+
+  bogus, err = ctx:get_params({ { name = "no-such-kdf-param", data = 0 } })
+  lu.assertNil(bogus, "get_params() accepted an unknown parameter name")
+  lu.assertIsString(err)
+end

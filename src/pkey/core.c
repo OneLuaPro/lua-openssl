@@ -2,7 +2,31 @@
  * pkey core module
  * Core key management, type mapping, and module registration
  *
+ * `pkey` generates, reads, exports and signs with `EVP_PKEY` objects.  A key is
+ * an `openssl.evp_pkey` userdata; the class methods (sign, verify, encrypt,
+ * decrypt, derive, encapsulate, decapsulate, export, parse, ...) are the same
+ * whether the key came from pkey.new(), pkey.read() or `pkey.get_public()`.
+ *
+ * Post-quantum algorithms are not a separate code path here: ML-DSA (FIPS 204),
+ * ML-KEM (FIPS 203), SLH-DSA (FIPS 205) and Falcon are ordinary `EVP_PKEY`
+ * types, so pkey.new('ML-DSA-44'), sign/verify, export and read work unchanged
+ * wherever the OpenSSL in use can supply them.  The spellings these algorithms
+ * answer to, and which build provides which, are listed in `pkey.pqc_names`.
+ *
  * @module pkey
+ * @see pkey.pqc_names
+ * @usage
+ *   local openssl = require('openssl')
+ *   local pkey = openssl.pkey
+ *
+ *   local key = pkey.new('rsa', 2048)
+ *   local pub = pkey.get_public(key)
+ *   assert(pkey.verify(pub, 'hello', pkey.sign(key, 'hello')))
+ *
+ *   -- post-quantum keys are used through the very same calls
+ *   local pq = pkey.new('ML-DSA-44')     -- needs OpenSSL 3.5+ or a provider
+ *   local pqpub = pkey.get_public(pq)
+ *   assert(pkey.verify(pqpub, 'hello', pkey.sign(pq, 'hello')))
  */
 #include "pkey.h"
 
@@ -16,6 +40,66 @@
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 #endif
 
+/***
+ * Post-quantum algorithm names, and the NID each spelling resolves to.
+ *
+ * The `pkey` module table carries one integer per known algorithm name, so
+ * `openssl.pkey['ML-DSA-44']` is the NID pkey.new() would use (1457 on
+ * OpenSSL 3.5).  A name answers under two families of spelling because two
+ * naming eras exist:
+ *
+ *   old OQS provider names   DILITHIUM2   KYBER768   SPHINCS-SHA256   FALCON512
+ *   NIST standardized names  ML-DSA-44    ML-KEM-768 SLH-DSA-SHA2-128S  (none)
+ *
+ * Both families map to the same NID when the NID is the same one -- the entry
+ * pair shares it.  Which entries exist at all is decided at compile time, one
+ * `#ifdef EVP_PKEY_*` per NID: on a stock OpenSSL 3.5 the NIST names are
+ * present and the OQS spellings are not (nothing in the headers defines
+ * `EVP_PKEY_DILITHIUM2` there); with the oqsprovider headers in the include
+ * path both are.  A name missing from this table can still be accepted by
+ * pkey.new(), which asks `OBJ_txt2nid()` first and only then falls back to it,
+ * so a name is best probed with pcall(pkey.new, name) rather than looked up
+ * here.
+ *
+ * One line per NID; where both spellings exist they share the NID of the pair:
+ *
+ *   ML-DSA / DILITHIUM                ML-DSA, any level
+ *   ML-DSA-44 / DILITHIUM2            FIPS 204 level 2, signature
+ *   ML-DSA-65 / DILITHIUM3            FIPS 204 level 3, signature
+ *   ML-DSA-87 / DILITHIUM5            FIPS 204 level 5, signature
+ *   ML-KEM / KYBER                    ML-KEM, any level
+ *   ML-KEM-512 / KYBER512             FIPS 203 level 1, encapsulation
+ *   ML-KEM-768 / KYBER768             FIPS 203 level 3, encapsulation
+ *   ML-KEM-1024 / KYBER1024           FIPS 203 level 5, encapsulation
+ *   SLH-DSA / SPHINCS                 SLH-DSA, any parameter set
+ *   SLH-DSA-SHA2-128S                 FIPS 205, no OQS spelling
+ *   SLH-DSA-SHA2-128F                 FIPS 205
+ *   SLH-DSA-SHA2-192S                 FIPS 205
+ *   SLH-DSA-SHA2-192F                 FIPS 205
+ *   SLH-DSA-SHA2-256S                 FIPS 205
+ *   SLH-DSA-SHA2-256F                 FIPS 205
+ *   SLH-DSA-SHAKE-128S                FIPS 205
+ *   SLH-DSA-SHAKE-128F                FIPS 205
+ *   SLH-DSA-SHAKE-192S                FIPS 205
+ *   SLH-DSA-SHAKE-192F                FIPS 205
+ *   SLH-DSA-SHAKE-256S                FIPS 205
+ *   SLH-DSA-SHAKE-256F                FIPS 205
+ *   SPHINCS-SHA256                    OQS parameter set, no NIST name
+ *   SPHINCS-SHAKE256                  OQS parameter set, no NIST name
+ *   FALCON                            Falcon, any level, OQS provider only
+ *   FALCON512                         OQS provider only, no NIST name
+ *   FALCON1024                        OQS provider only, no NIST name
+ *
+ * @table pkey.pqc_names
+ * @usage
+ *   local openssl = require('openssl')
+ *   print(openssl.pkey['ML-DSA-44'])   --> 1457 on OpenSSL 3.5, nil on 1.1.1
+ *   print(openssl.pkey['DILITHIUM2'])  --> nil unless the OQS NID is in the headers
+ *
+ *   -- the honest availability check is a key generation attempt
+ *   local ok, key = pcall(openssl.pkey.new, 'ML-KEM-768')
+ *   print(ok and key ~= nil)
+ */
 /* ========================================================================
  * Type mapping: standard_name2type and helpers
  * ======================================================================== */
@@ -102,6 +186,22 @@ static const OSSL_ITEM standard_name2type[] = {
   { EVP_PKEY_KYBER1024, "ML-KEM-1024" },
 #endif
 
+/* No release defines EVP_PKEY_KYBER* (oqsprovider headers aside), so on a
+ * stock build everything above compiles out -- but the NIDs do exist in
+ * obj_mac.h on 3.5, 4.0 and Tongsuo, and they are what EVP_PKEY_id() returns
+ * for a freshly generated ML-KEM key.  Without these the same key was named by
+ * OBJ_nid2sn() as "id-alg-ml-kem-768" while the copy read back from DER said
+ * "ML-KEM-768". */
+#ifdef NID_ML_KEM_512
+  { NID_ML_KEM_512,  "ML-KEM-512"  },
+#endif
+#ifdef NID_ML_KEM_768
+  { NID_ML_KEM_768,  "ML-KEM-768"  },
+#endif
+#ifdef NID_ML_KEM_1024
+  { NID_ML_KEM_1024, "ML-KEM-1024" },
+#endif
+
 /* Falcon */
 #ifdef EVP_PKEY_FALCON
   { EVP_PKEY_FALCON,    "FALCON"      },
@@ -186,9 +286,8 @@ static const OSSL_ITEM standard_name2type[] = {
 #endif
 };
 
-#if (OPENSSL_VERSION_NUMBER < 0x30000130L || defined(LIBRESSL_VERSION_NUMBER))
 int
-evp_pkey_name2type(const char *name)
+luaopenssl_pkey_name2type(const char *name)
 {
   size_t i;
 
@@ -200,7 +299,7 @@ evp_pkey_name2type(const char *name)
 }
 
 const char *
-evp_pkey_type2name(int type)
+luaopenssl_pkey_type2name(int type)
 {
   size_t      i;
   const char *ret = NULL;
@@ -214,7 +313,51 @@ evp_pkey_type2name(int type)
 
   return ret;
 }
-#endif
+
+/* The type name of a key, spelled the way this module itself spells it.
+ *
+ * The NID is asked first, exactly as before 3.0 -- an SM2 key made through the
+ * EC keymgmt reports "EC" as its keymgmt name on 3.x while EVP_PKEY_id() says
+ * NID_sm2, and the module has always called that SM2.
+ *
+ * When the NID names nothing, 3.x can still answer: a key read back from
+ * DER/PEM carries keymgmt data only, EVP_PKEY_id() is -1, and every NID lookup
+ * comes back empty -- that is what left parse().type out for PQC keys that
+ * had been exported once.  ossl_pkey_type_name() returns the keymgmt name then
+ * (NULL below 3.0 and on LibreSSL, which have no keymgmt and no such key).  It
+ * is OpenSSL's own spelling -- SLH-DSA-SHA2-128s, with a lowercase parameter
+ * letter -- so where that spelling resolves to a NID our table knows, the
+ * table's spelling is used instead: info.type then reads the same for a key
+ * fresh from pkey.new() and for one read back from DER.
+ *
+ * OBJ_nid2sn() / OBJ_nid2ln() remain the last resort for a NID nobody listed.
+ * NULL when nothing can name the key; the caller then leaves "type" out.
+ */
+static const char *
+pkey_type_name(EVP_PKEY *pkey, int typ)
+{
+  const char *tname = NULL;
+
+  if (typ > 0) {
+    tname = luaopenssl_pkey_type2name(typ);
+    if (tname == NULL)
+      tname = OBJ_nid2sn(typ);
+    if (tname == NULL)
+      tname = OBJ_nid2ln(typ);
+  }
+
+  if (tname == NULL) {
+    tname = ossl_pkey_type_name(pkey);
+    if (tname != NULL) {
+      int         nid = OBJ_txt2nid(tname);
+      const char *alt = nid != NID_undef ? luaopenssl_pkey_type2name(nid) : NULL;
+      if (alt != NULL)
+        tname = alt;
+    }
+  }
+
+  return tname;
+}
 
 /* ========================================================================
  * PQC signature algorithm NID table
@@ -411,6 +554,7 @@ evp_pkey_needs_null_digest(EVP_PKEY *pkey)
 /***
  * free EVP_PKEY object
  * @function __gc
+ * @treturn nil always returns nil
  */
 int
 openssl_pkey_free(lua_State *L)
@@ -428,6 +572,11 @@ openssl_pkey_free(lua_State *L)
  * get key bits
  * @function bits
  * @treturn integer key size in bits
+ *
+ * For the keymgmt-only algorithms (ML-DSA, ML-KEM, SLH-DSA) this is
+ * `EVP_PKEY_bits()` as it comes, i.e. the size of the key material
+ * (ML-DSA-44 -> 10496), not a security level; `parse()`'s `security_bits` is the
+ * field that answers the latter (128 for ML-DSA-44).
  */
 int
 openssl_pkey_bits(lua_State *L)
@@ -439,16 +588,18 @@ openssl_pkey_bits(lua_State *L)
 }
 
 /* ========================================================================
- * openssl_pkey_mssing_parameters
+ * openssl_pkey_missing_parameters
  * ======================================================================== */
 
 /***
  * check if key parameters are missing
- * @function missing_paramaters
+ * @function missing_parameters
  * @treturn boolean true if key is missing parameters
+ *
+ * The old name `missing_paramaters` is kept as a legacy alias.
  */
 int
-openssl_pkey_mssing_parameters(lua_State *L)
+openssl_pkey_missing_parameters(lua_State *L)
 {
   EVP_PKEY *pkey = CHECK_OBJECT(1, EVP_PKEY, "openssl.evp_pkey");
   int       ret = EVP_PKEY_missing_parameters(pkey);
@@ -463,7 +614,16 @@ openssl_pkey_mssing_parameters(lua_State *L)
 /***
  * return key is private or not
  * @function is_private
- * @treturn boolean ture is private or public key
+ * @treturn boolean true is private or public key
+ *
+ * What answers the question depends on what the OpenSSL build offers.  On
+ * 3.0+ the key types without a legacy accessor (ML-DSA, ML-KEM, SLH-DSA,
+ * Falcon, and any other keymgmt-only type) go through
+ * `EVP_PKEY_private_check()`; below 3.0 the EdDSA/XEC types, which keep their
+ * private part as raw bytes, are asked with `EVP_PKEY_get_raw_private_key()`.
+ * export() relies on this to pick the private encoding, so a private
+ * Ed25519 key answers true on 1.1.x too instead of exporting its public
+ * half.
  */
 int
 openssl_pkey_is_private1(lua_State *L)
@@ -577,41 +737,48 @@ openssl_pkey_get_public(lua_State *L)
  * @function parse
  * @treturn table infos with key bits, size, type, and algorithm-specific fields.
  *  For traditional algorithms (RSA, DSA, DH, EC), includes the raw key object
- *  (rsa, dsa, dh, ec) with factor hex encoded bignums.
- *  For PQC algorithms (ML-DSA, ML-KEM, SLH-DSA, etc.), includes:
- *    - algorithm: the algorithm identifier string
- *    - pub_key_raw: raw public key bytes (if available)
- *    - security_bits: estimated security strength in bits
+ *  (rsa, dsa, dh, ec) with factor hex encoded bignums; SM2 adds sm2.
+ *  For PQC algorithms (ML-DSA, ML-KEM, SLH-DSA, etc.) the fields come from
+ *  the OpenSSL 3.x PARAM API and are present only when the key answers for
+ *  them:
+ *    - `type`: algorithm name, e.g. "ML-DSA-44"
+ *    - `algorithm`: `OSSL_PKEY_PARAM_ALGORITHM_ID`, when the provider offers it
+ *    - `pub_key_raw`: raw public key bytes, `OSSL_PKEY_PARAM_PUB_KEY`
+ *    - `security_bits`: security strength in bits, `OSSL_PKEY_PARAM_SECURITY_BITS`
+ *  A freshly generated ML-DSA-44 key reports bits 10496, size 2420 (the
+ *  signature size), `security_bits` 128 and a `pub_key_raw` of the public key.
+ *
+ *  `type` is the name the `pkey` module itself uses -- the one pkey.new() takes
+ *  and pkey.pqc_names lists -- and it reads the same for a key from pkey.new()
+ *  and for one read back from DER/PEM.  A key read back is keymgmt data with
+ *  `EVP_PKEY_id()` == -1, so the name there comes from the keymgmt itself, not
+ *  from a NID (see pkey_type_name()).
  * @usage
  * local info = key:parse()
  * print(info.type, info.bits, info.size)
  * -- For PQC keys:
- * -- print(info.algorithm, info.security_bits)
+ * -- print(info.type, info.security_bits, #info.pub_key_raw)
  */
 int
 openssl_pkey_parse(lua_State *L)
 {
   EVP_PKEY *pkey = CHECK_OBJECT(1, EVP_PKEY, "openssl.evp_pkey");
   int       typ = EVP_PKEY_id(pkey);
+  int       have_type;
 
   lua_newtable(L);
 
   AUXILIAR_SET(L, -1, "bits", EVP_PKEY_bits(pkey), integer);
   AUXILIAR_SET(L, -1, "size", EVP_PKEY_size(pkey), integer);
 
-  /* Get type name: first try our lookup table, then fall back to OBJ_nid2sn */
+  /* Type name; see pkey_type_name() for where it comes from.  Reading it
+   * through the keymgmt name is what makes a key read back from DER/PEM name
+   * itself: EVP_PKEY_id() is -1 there and the NID tables know nothing. */
   {
-    const char *tname = evp_pkey_type2name(typ);
-    if (tname == NULL) {
-      /* For unknown types (e.g., PQC algorithms on OpenSSL 3.5+),
-       * try to get the short name from the NID */
-      tname = OBJ_nid2sn(typ);
-    }
-    if (tname == NULL) {
-      /* Last resort: use the long name */
-      tname = OBJ_nid2ln(typ);
-    }
-    AUXILIAR_SET(L, -1, "type", tname, string);
+    const char *tname = pkey_type_name(pkey, typ);
+    if (tname != NULL)
+      AUXILIAR_SET(L, -1, "type", tname, string);
+    have_type = (tname != NULL);
   }
 
   switch (typ) {
@@ -671,8 +838,13 @@ openssl_pkey_parse(lua_State *L)
       if (EVP_PKEY_get_utf8_string_param(pkey, OSSL_PKEY_PARAM_ALGORITHM_ID,
                                           alg_name, sizeof(alg_name), &alg_len)) {
         AUXILIAR_SET(L, -1, "algorithm", alg_name, string);
-        /* Also update the "type" field with the actual algorithm name */
-        AUXILIAR_SET(L, -1, "type", alg_name, string);
+        /* Only a last resort for "type": it is already the keymgmt name on
+         * 3.x, and the provider's algorithm-id string is not the spelling
+         * pkey.new() answers to. */
+        if (!have_type) {
+          AUXILIAR_SET(L, -1, "type", alg_name, string);
+          have_type = 1;
+        }
       }
 
       /* Try to get public key raw bytes for display */
@@ -702,7 +874,7 @@ openssl_pkey_parse(lua_State *L)
 #else
     {
       /* On older OpenSSL, just record the type name if we can */
-      const char *tname = evp_pkey_type2name(typ);
+      const char *tname = luaopenssl_pkey_type2name(typ);
       if (tname) {
         AUXILIAR_SET(L, -1, "key_type_name", tname, string);
         /* Also update the "type" field */
@@ -728,11 +900,18 @@ openssl_pkey_parse(lua_State *L)
 /***
 export evp_pkey as pem/der string
 @function export
-@tparam[opt='pem'] string support export as 'pem' or 'der' format, default is 'pem'
+@tparam[opt='pem'] string fmt export as 'pem' or 'der' format, default is 'pem'
 @tparam[opt=false] boolean raw true for export low layer key just rsa,dsa,ec
 @tparam[opt] string passphrase if given, export key will encrypt with aes-128-cbc,
 only need when export private key
-@treturn string
+@treturn string key in the requested encoding
+
+A key whose algorithm has no low-level export (ML-DSA, ML-KEM, SLH-DSA, Falcon,
+and anything else keymgmt-only) is written as PKCS#8 PrivateKeyInfo for a
+private key and SubjectPublicKeyInfo for a public one; `raw` is ignored for
+them.  pkey.read() reads such a key back with the generic path, so an
+export/read round trip keeps sign and verify working.
+@see pkey.pqc_names
 */
 int openssl_pkey_export(lua_State *L)
 {
@@ -865,7 +1044,7 @@ int openssl_pkey_export(lua_State *L)
 }
 
 /* ========================================================================
- * openssl_pkey_encrypt / decrypt (RSA only)
+ * openssl_pkey_encrypt / decrypt (RSA and SM2)
  * ======================================================================== */
 
 /***
@@ -874,8 +1053,31 @@ int openssl_pkey_export(lua_State *L)
  * supports 6 padding modes. They are: pkcs1, sslv23, no, oaep, x931, pss.
  * @function encrypt
  * @tparam string data data to be encrypted
- * @tparam string[opt='pkcs1'] string padding padding mode
+ * @tparam[opt='pkcs1'] string padding padding mode, RSA only; parsed and validated
+ *  for an SM2 key too, but no padding is applied there
  * @treturn string encrypted message
+ * @treturn[2] nil on failure
+ *
+ * RSA and SM2 keys are accepted (`pub:encrypt(data)` and
+ * `pkey.encrypt(pub, data)` are the same call); any other key type raises an
+ * argument error.
+ *
+ * For SM2 the ciphertext is the DER `SM2Cipher` that OpenSSL produces,
+ * `SEQUENCE { x INTEGER, y INTEGER, C3 OCTET STRING, C2 OCTET STRING }` -- not
+ * the bare GB/T 32918 `C1‖C3‖C2` concatenation.  Callers that need the bare
+ * form unwrap the SEQUENCE themselves.  Its length is not `EVP_PKEY_size()`
+ * (72 for an SM2 key): a 16 byte plaintext gives 122..124 bytes, 32 bytes 141,
+ * 200 bytes 311, so it is always larger than the key size and the length has to
+ * be asked of OpenSSL before the output buffer is allocated.
+ *
+ * SM2 encryption always uses the default user id `1234567812345678`; unlike
+ * sign/verify it takes no `distid`, and an SM2 key has no padding mode.
+ *
+ * @see openssl/evp.h:EVP_PKEY_encrypt
+ * @usage
+ * local pub = pkey.get_public(pkey.new('ec', 'SM2'))
+ * local ct = assert(pub:encrypt('hello sm2'))
+ * print(#ct)                       --> larger than EVP_PKEY_size(): 72
  */
 int
 openssl_pkey_encrypt(lua_State *L)
@@ -885,23 +1087,38 @@ openssl_pkey_encrypt(lua_State *L)
   const char   *data = luaL_checklstring(L, 2, &dlen);
   int           padding = openssl_get_padding(L, 3, "pkcs1");
   ENGINE       *engine = lua_isnoneornil(L, 4) ? NULL : CHECK_OBJECT(4, ENGINE, "openssl.engine");
-  size_t        clen = EVP_PKEY_size(pkey);
   EVP_PKEY_CTX *ctx = NULL;
   int           ret = 0;
   int           typ = EVP_PKEY_type(EVP_PKEY_id(pkey));
+  int           is_sm2 = 0;
 
-  luaL_argcheck(
-    L, typ == EVP_PKEY_RSA || typ == EVP_PKEY_RSA2, 1, "EVP_PKEY must be of type RSA or RSA2");
+#if defined(OPENSSL_SUPPORT_SM2)
+  is_sm2 = openssl_pkey_is_sm2(pkey);
+#endif
+
+  luaL_argcheck(L, typ == EVP_PKEY_RSA || typ == EVP_PKEY_RSA2 || is_sm2, 1,
+                "EVP_PKEY must be of type RSA, RSA2 or SM2");
 
   ctx = EVP_PKEY_CTX_new(pkey, engine);
-  if (EVP_PKEY_encrypt_init(ctx) == 1) {
-    if (EVP_PKEY_CTX_set_rsa_padding(ctx, padding) == 1) {
-      byte *buf = malloc(clen);
-      if (EVP_PKEY_encrypt(ctx, buf, &clen, (const unsigned char *)data, dlen) == 1) {
-        lua_pushlstring(L, (const char *)buf, clen);
-        ret = 1;
+  if (ctx != NULL && EVP_PKEY_encrypt_init(ctx) == 1) {
+    /* SM2 has no padding mode, so the RSA-only ctrl is skipped for it. */
+    if (is_sm2 || EVP_PKEY_CTX_set_rsa_padding(ctx, padding) == 1) {
+      /* The SM2 ciphertext is a variable-length DER SEQUENCE (122..311 bytes)
+       * that is not bounded by EVP_PKEY_size() -- 72 for an SM2 key -- so the
+       * length is queried first, the same two-pass pattern ctx:encrypt() uses.
+       * RSA answers the key size on both passes, exactly as before. */
+      size_t outlen = 0;
+
+      if (EVP_PKEY_encrypt(ctx, NULL, &outlen, (const unsigned char *)data, dlen) == 1) {
+        byte *buf = malloc(outlen);
+
+        if (buf != NULL
+            && EVP_PKEY_encrypt(ctx, buf, &outlen, (const unsigned char *)data, dlen) == 1) {
+          lua_pushlstring(L, (const char *)buf, outlen);
+          ret = 1;
+        }
+        free(buf);
       }
-      free(buf);
     }
   }
   EVP_PKEY_CTX_free(ctx);
@@ -914,9 +1131,21 @@ openssl_pkey_encrypt(lua_State *L)
  * pair with encrypt
  * @function decrypt
  * @tparam string data data to be decrypted
- * @tparam string[opt='pkcs1'] string padding padding mode
+ * @tparam[opt='pkcs1'] string padding padding mode, RSA only; parsed and validated
+ *  for an SM2 key too, but no padding is applied there
  * @treturn[1] string result
  * @treturn[2] nil
+ *
+ * Accepts RSA and SM2 keys, the counterpart of encrypt().  SM2 answers a
+ * plaintext that is shorter than the ciphertext it was given -- the plaintext
+ * length is asked of OpenSSL first, so the 72 bytes `EVP_PKEY_size()` reports
+ * for an SM2 key no longer caps the result.  A ciphertext that was produced
+ * with another key (or tampered with) returns nil rather than raising.
+ *
+ * @see openssl/evp.h:EVP_PKEY_decrypt
+ * @usage
+ * local ct = assert(pub:encrypt('hello sm2'))
+ * assert(pri:decrypt(ct) == 'hello sm2')
  */
 int
 openssl_pkey_decrypt(lua_State *L)
@@ -926,24 +1155,35 @@ openssl_pkey_decrypt(lua_State *L)
   const char   *data = luaL_checklstring(L, 2, &dlen);
   int           padding = openssl_get_padding(L, 3, "pkcs1");
   ENGINE       *engine = lua_isnoneornil(L, 4) ? NULL : CHECK_OBJECT(4, ENGINE, "openssl.engine");
-  size_t        clen = EVP_PKEY_size(pkey);
   EVP_PKEY_CTX *ctx = NULL;
   int           ret = 0;
   int           type = EVP_PKEY_type(EVP_PKEY_id(pkey));
+  int           is_sm2 = 0;
 
-  luaL_argcheck(
-    L, type == EVP_PKEY_RSA || type == EVP_PKEY_RSA2, 1, "EVP_PKEY must be of type RSA or RSA2");
+#if defined(OPENSSL_SUPPORT_SM2)
+  is_sm2 = openssl_pkey_is_sm2(pkey);
+#endif
+
+  luaL_argcheck(L, type == EVP_PKEY_RSA || type == EVP_PKEY_RSA2 || is_sm2, 1,
+                "EVP_PKEY must be of type RSA, RSA2 or SM2");
 
   ctx = EVP_PKEY_CTX_new(pkey, engine);
-  if (EVP_PKEY_decrypt_init(ctx) == 1) {
-    if (EVP_PKEY_CTX_set_rsa_padding(ctx, padding) == 1) {
-      byte *buf = malloc(clen);
+  if (ctx != NULL && EVP_PKEY_decrypt_init(ctx) == 1) {
+    if (is_sm2 || EVP_PKEY_CTX_set_rsa_padding(ctx, padding) == 1) {
+      /* Same two-pass length query as encrypt: an SM2 plaintext is not
+       * EVP_PKEY_size() bytes, and RSA answers the key size both times. */
+      size_t outlen = 0;
 
-      if (EVP_PKEY_decrypt(ctx, buf, &clen, (const unsigned char *)data, dlen) == 1) {
-        lua_pushlstring(L, (const char *)buf, clen);
-        ret = 1;
+      if (EVP_PKEY_decrypt(ctx, NULL, &outlen, (const unsigned char *)data, dlen) == 1) {
+        byte *buf = malloc(outlen);
+
+        if (buf != NULL
+            && EVP_PKEY_decrypt(ctx, buf, &outlen, (const unsigned char *)data, dlen) == 1) {
+          lua_pushlstring(L, (const char *)buf, outlen);
+          ret = 1;
+        }
+        free(buf);
       }
-      free(buf);
     }
   }
   EVP_PKEY_CTX_free(ctx);
@@ -959,7 +1199,18 @@ openssl_pkey_decrypt(lua_State *L)
  * create EVP_PKEY_CTX context for public key operations
  * @function ctx
  * @tparam[opt] openssl.engine engine optional engine for hardware acceleration
- * @treturn evp_pkey_ctx public key context object for RSA operations
+ * @treturn evp_pkey_ctx public key context object for RSA and SM2 operations
+ * @treturn[2] nil
+ * @treturn[2] string error message
+ *
+ * The context is bound to the key, so ctx:encrypt()/ctx:decrypt()/ctx:sign()
+ * work on RSA and SM2 keys alike.  SM2 encryption always uses the default user
+ * id `1234567812345678`: a `distid` ctrl only has an effect on sign/verify.
+ *
+ * @see openssl/evp.h:EVP_PKEY_CTX_new
+ * @usage
+ * local ctx = pkey.new('ec', 'SM2'):ctx()
+ * local ct = assert(ctx:encrypt_init():encrypt('hello sm2'))
  */
 int
 openssl_pkey_ctx(lua_State *L)
@@ -968,9 +1219,14 @@ openssl_pkey_ctx(lua_State *L)
   ENGINE       *engine = lua_isnoneornil(L, 2) ? NULL : CHECK_OBJECT(2, ENGINE, "openssl.engine");
   EVP_PKEY_CTX *ctx = NULL;
   int           typ = EVP_PKEY_type(EVP_PKEY_id(pkey));
+  int           is_sm2 = 0;
 
-  luaL_argcheck(
-    L, typ == EVP_PKEY_RSA || typ == EVP_PKEY_RSA2, 1, "EVP_PKEY must be of type RSA or RSA2");
+#if defined(OPENSSL_SUPPORT_SM2)
+  is_sm2 = openssl_pkey_is_sm2(pkey);
+#endif
+
+  luaL_argcheck(L, typ == EVP_PKEY_RSA || typ == EVP_PKEY_RSA2 || is_sm2, 1,
+                "EVP_PKEY must be of type RSA, RSA2 or SM2");
 
   ctx = EVP_PKEY_CTX_new(pkey, engine);
   if (ctx) {
@@ -988,9 +1244,16 @@ openssl_pkey_ctx(lua_State *L)
 /***
  * create new EVP_PKEY_CTX context
  * @function ctx_new
- * @tparam string alg algorithm name
+ * @tparam string|integer alg algorithm name or NID; a name is resolved with
+ *  `OBJ_txt2nid()` only, so it must be one the OpenSSL in use knows, e.g.
+ *  'RSA', 'EC', or 'ML-DSA-44' on 3.5+; see `pkey.pqc_names`
  * @tparam[opt] openssl.engine engine optional engine for hardware acceleration
  * @treturn evp_pkey_ctx public key context object
+ * @treturn[2] nil
+ * @treturn[2] string error message
+ * @usage
+ * local ctx = pkey.ctx_new('ML-KEM-768')   -- ctx:keygen() then yields a ML-KEM key
+ * local ctx2 = pkey.ctx_new('ED25519')
  */
 int
 openssl_pkey_ctx_new(lua_State *L)
@@ -1012,6 +1275,7 @@ openssl_pkey_ctx_new(lua_State *L)
 /***
  * free EVP_PKEY_CTX context
  * @function __gc
+ * @treturn nil always returns nil
  */
 int
 openssl_pkey_ctx_free(lua_State *L)
@@ -1053,6 +1317,25 @@ openssl_pkey_ctx_keygen(lua_State *L)
 /***
  * ctrl
  * @function ctrl
+ * @tparam integer|string type ctrl type number, or a ctrl name string
+ * @tparam integer|string value ctrl p1 value when type is a number, or the
+ *  value string handed to `EVP_PKEY_CTX_ctrl_str()` when type is a string
+ * @tparam[opt=0] integer p2 ctrl p2 value, only for the numeric form
+ * @treturn boolean true when OpenSSL accepted the control
+ *
+ * Only `ret > 0` is reported as true, so OpenSSL's -2 "unsupported" (and -1)
+ * both read as false, exactly as before.  A control the ctx does not know at
+ * all is therefore indistinguishable from one that was refused: `distid` on
+ * an SM2 key answers false after encrypt_init()/decrypt_init() on OpenSSL
+ * 4.1.1, and SM2 encryption always uses the default user id
+ * `1234567812345678` -- only sign/verify honour a custom `distid`.  On a
+ * keygen ctx the same call answers true, which says nothing about encryption.
+ *
+ * @see openssl/evp.h:EVP_PKEY_CTX_ctrl_str
+ * @usage
+ * local ctx = pkey.new('rsa', 2048):ctx()
+ * local ok = ctx:encrypt_init():ctrl('rsa_padding_mode', 'oaep')
+ * print(ok)                        --> true
  */
 int
 openssl_pkey_ctx_ctrl(lua_State *L)
@@ -1279,7 +1562,9 @@ luaL_Reg pkey_funcs[] = {
 #if defined(OPENSSL_SUPPORT_SM2) && OPENSSL_VERSION_NUMBER < 0x30000000
   { "as_sm2",             openssl_pkey_as_sm2            },
 #endif
-  { "missing_paramaters", openssl_pkey_mssing_parameters },
+  { "missing_parameters", openssl_pkey_missing_parameters },
+  /* retained for backward compatibility; new code should use missing_parameters */
+  { "missing_paramaters", openssl_pkey_missing_parameters },
 
   { "__gc",               openssl_pkey_free              },
   { "__tostring",         auxiliar_tostring              },

@@ -115,6 +115,16 @@ err:
  *
  * Both old OQS provider names (DILITHIUM2, KYBER768, SPHINCS-SHA256) and
  * standardized NIST names (ML-DSA-44, ML-KEM-768, SLH-DSA-SHA2-128S) are supported.
+ * The name is looked up with `OBJ_txt2nid()` first and only then in the pkey
+ * name table (`pkey.pqc_names`), so a spelling the running OpenSSL knows works
+ * even when it is not in that table.  A name the build cannot supply raises
+ * "not support <alg>" from `luaL_error`, i.e. it is raised, not returned --
+ * probe with pcall(pkey.new, name) when the answer is not known in advance.
+ *
+ * Generation is `EVP_PKEY_CTX_new_id()` + `EVP_PKEY_keygen()` for these names;
+ * bits, e and eng are ignored for them.
+ *
+ * @see pkey.pqc_names
  *
  * @usage
  * -- Generate ML-DSA-44 (Dilithium2) key pair
@@ -128,7 +138,7 @@ err:
 /***
  * create a new keypair by factors of keypair or get public key only
  * @function new
- * @tparam table factors create private/public key, key alg only accept accept 'rsa','dsa','dh','ec'
+ * @tparam table factors create private/public key, key alg only accept 'rsa','dsa','dh','ec'
  * and must exist<\/br>
  * when arg is rsa, table may with key n,e,d,p,q,dmp1,dmq1,iqmp, both are binary string or openssl.bn<br>
  * when arg is dsa, table may with key p,q,g,priv_key,pub_key, both are binary string or openssl.bn<br>
@@ -235,7 +245,7 @@ openssl_pkey_new(lua_State *L)
       int nid = OBJ_txt2nid(alg);
       if (nid == NID_undef) {
         /* Try case-insensitive lookup via our type table */
-        nid = evp_pkey_name2type(alg);
+        nid = luaopenssl_pkey_name2type(alg);
       }
 
       if (nid > 0) {
@@ -256,7 +266,7 @@ openssl_pkey_new(lua_State *L)
       }
     }
   } else if (lua_istable(L, 1)) {
-    /* contruct key from factors in Lua table */
+    /* construct key from factors in Lua table */
     lua_getfield(L, 1, "alg");
     alg = luaL_optstring(L, -1, alg);
     lua_pop(L, 1);
@@ -475,7 +485,7 @@ openssl_pkey_new(lua_State *L)
       EC_GET_FIELD(x);
       EC_GET_FIELD(y);
       EC_GET_FIELD(z);
-      if (z) luaL_error(L, "only accpet affine co-ordinates");
+      if (z) luaL_error(L, "only accept affine co-ordinates");
 
 #if OPENSSL_VERSION_NUMBER >= 0x30000000L && !defined(LIBRESSL_VERSION_NUMBER)
       pkey = openssl_new_pkey_ec_with(group, x, y, d);

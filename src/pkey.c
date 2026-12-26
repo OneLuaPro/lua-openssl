@@ -185,6 +185,27 @@ openssl_pkey_is_private(EVP_PKEY *pkey)
     break;
   }
 #endif
+#ifdef LUAOPENSSL_HAVE_RAWPKEY
+  /* EdDSA and XEC keys: the switch above has no case for them, so on 1.1.x a
+   * freshly generated ED25519/X25519 key answered 0 here -- and export() then
+   * wrote the public half of a private key (ROADMAP R-14).  They keep their
+   * private part as raw bytes; EVP_PKEY_get_raw_private_key() is the only way
+   * to ask below 3.0. */
+  case EVP_PKEY_ED25519:
+  case EVP_PKEY_ED448:
+  case EVP_PKEY_X25519:
+  case EVP_PKEY_X448: {
+    /* 1.1.x answers the *length* query with the fixed size of the algorithm
+     * even for a public-only key, so the length proves nothing; the private
+     * part has to be read into a buffer.  64 bytes covers the largest raw
+     * private key of the four types (X448: 56, ED448: 57). */
+    unsigned char raw[64];
+    size_t        len = sizeof(raw);
+
+    ret = EVP_PKEY_get_raw_private_key(pkey, raw, &len) == 1;
+    break;
+  }
+#endif
   default:
     break;
   }
@@ -193,8 +214,11 @@ openssl_pkey_is_private(EVP_PKEY *pkey)
 #endif
 }
 
+/* Not static: src/misc.c needs it to pick SM3 as the default digest for a
+ * signer key (get_digest_for_pkey()), and private.h declares it under the
+ * same OPENSSL_SUPPORT_SM2 guard as this definition. */
 #if defined(OPENSSL_SUPPORT_SM2)
-static int
+int
 openssl_pkey_is_sm2(const EVP_PKEY *pkey)
 {
   int id;
@@ -207,10 +231,22 @@ openssl_pkey_is_sm2(const EVP_PKEY *pkey)
 #endif
 
   id = EVP_PKEY_base_id(pkey);
-  if (id == EVP_PKEY_EC) {
 #if OPENSSL_VERSION_NUMBER >= 0x30000000L && !defined(LIBRESSL_VERSION_NUMBER)
-    /* OpenSSL 3.0+ way: use PARAM API to get curve name */
-    char curve_name[256];
+  /* OpenSSL 3.0+ way: ask the PARAM API for the curve name.
+   *
+   * The NID alone is not enough on 3.x.  A key read back from DER/PEM without
+   * a type hint is *provider-native*: EVP_PKEY_get_id() is -1 and
+   * EVP_PKEY_base_id() is EVP_PKEY_NONE (0), so a `base_id == EVP_PKEY_EC`
+   * test answers "not SM2" for a perfectly good SM2 key -- silently.  What
+   * keyed off that answer: the encrypt/decrypt/ctx type gate refused such a
+   * key, EVP_PKEY_CTX_set1_id() was never called for it (so a custom SM2 user
+   * id was dropped and the default ZA id signed/verified instead), and the
+   * default digest for signing stayed sha256.  The curve is still reported
+   * through OSSL_PKEY_PARAM_GROUP_NAME for both flavours, so ask the PARAM
+   * API whenever the id is EC *or* unknown.  (A non-EC provider-native key
+   * simply has no group name and falls through to 0.) */
+  if (id == EVP_PKEY_EC || id == EVP_PKEY_NONE) {
+    char   curve_name[256];
     size_t curve_name_len = sizeof(curve_name);
     if (EVP_PKEY_get_utf8_string_param(pkey, OSSL_PKEY_PARAM_GROUP_NAME,
                                         curve_name, sizeof(curve_name), &curve_name_len)) {
@@ -222,15 +258,18 @@ openssl_pkey_is_sm2(const EVP_PKEY *pkey)
       int curve = OBJ_sn2nid(curve_name);
       return curve == NID_sm2;
     }
+  }
+  return 0;
 #else
+  if (id == EVP_PKEY_EC) {
     /* OpenSSL 1.x way */
     const EC_KEY   *ec = EVP_PKEY_get0_EC_KEY((EVP_PKEY *)pkey);
     const EC_GROUP *grp = EC_KEY_get0_group(ec);
     int             curve = EC_GROUP_get_curve_name(grp);
     return curve == NID_sm2;
-#endif
   }
   return 0;
+#endif
 }
 #endif
 

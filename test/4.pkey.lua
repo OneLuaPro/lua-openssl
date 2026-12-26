@@ -18,6 +18,7 @@ function TestPKEYMY:setUp()
   self.genalg = {
     { nil }, -- default to create rsa 1024 bits with 65537
     { "rsa", 2048, 3 }, -- create rsa with give bits length and e
+    { "rsa", 4096, 3 }, -- create rsa with give bits length and e
     { "ec", "prime256v1" },
     { "dh", 1024 },
   }
@@ -38,6 +39,8 @@ function TestPKEYMY:testBasic()
     if v[1] ~= "dh" and eng then
       k:set_engine(eng)
     end
+    assert(not k:missing_parameters())
+    -- legacy alias for the original (misspelled) name
     assert(not k:missing_paramaters())
     local k1 = assert(pkey.get_public(k), v[1])
     assert(not k1:is_private())

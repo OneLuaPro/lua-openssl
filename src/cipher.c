@@ -31,13 +31,24 @@ get EVP_CIPHER cipher algorithm object
 This function retrieves a cipher algorithm object by name, NID, or ASN1 object.
 The returned object can be used with cipher.new() to create a cipher context.
 
+A well-formed argument that this build cannot resolve returns nil instead of
+raising: the third return value says which of the two cases it is, so a
+caller can tell "this OpenSSL has no such cipher" from "I typed it wrong"
+(ROADMAP R-07).  A wrong *type* (nil, table, boolean, a userdata of another
+class) still raises an argument error -- that is a programming mistake, not a
+property of the library.
+
 @function get
 @tparam string|integer|openssl.asn1_object alg algorithm name, NID, or ASN1 object
 @treturn[1] openssl.evp_cipher cipher algorithm object
-@treturn[2] nil if algorithm not found
+@treturn[2] nil when the cipher cannot be resolved
 @treturn[2] string error message
+@treturn[2] string reason code: "absent" when the object database knows the name
+  but this build has no implementation (--no-rc4, unloaded provider, cipher
+  dropped upstream), "unknown" when the name/NID is not known at all
 @see cipher.new
 @see cipher.fetch
+@see openssl.features
 @usage
   local cipher = require('openssl').cipher
 
@@ -47,6 +58,12 @@ The returned object can be used with cipher.new() to create a cipher context.
   -- Get cipher by NID
   local aes_256_cbc_nid = cipher.get(423)  -- NID for AES-256-CBC
 
+  -- Branch on why a lookup failed instead of pcall()
+  local c, err, why = cipher.get('rc4')
+  if not c and why == 'absent' then
+    -- this build was configured without RC4
+  end
+
   -- Use with cipher.new()
   local ctx = cipher.new(aes_256_cbc, 'key', 'iv', true)  -- true for encryption
   local encrypted = ctx:update('data')
@@ -54,10 +71,7 @@ The returned object can be used with cipher.new() to create a cipher context.
 */
 static int openssl_cipher_get(lua_State *L)
 {
-  const EVP_CIPHER *cipher = get_cipher(L, 1, NULL);
-
-  PUSH_OBJECT((void *)cipher, "openssl.evp_cipher");
-  return 1;
+  return openssl_algorithm_get(L, 1);
 }
 
 #if (OPENSSL_VERSION_NUMBER >= 0x30000000L) && !defined(LIBRESSL_VERSION_NUMBER)
@@ -116,9 +130,10 @@ static int openssl_cipher_fetch(lua_State *L)
 
   if (cipher != NULL) {
     PUSH_OBJECT(cipher, "openssl.evp_cipher");
-    /* Mark this as a fetched object that needs to be freed */
-    lua_pushboolean(L, 1);
-    lua_rawsetp(L, LUA_REGISTRYINDEX, cipher);
+    /* One owning reference: this userdata's __gc drops exactly this one.
+     * A second fetch of the same cipher returns the same EVP_CIPHER with the
+     * refcount at 2, and both userdata must free -- see misc.c. */
+    openssl_shared_ref_up(L, cipher);
     return 1;
   }
 
@@ -159,16 +174,10 @@ static int openssl_cipher_gc(lua_State *L)
 {
   EVP_CIPHER *cipher = CHECK_OBJECT(1, EVP_CIPHER, "openssl.evp_cipher");
 
-  /* Check if this is a fetched object that needs to be freed */
-  lua_rawgetp(L, LUA_REGISTRYINDEX, cipher);
-  if (lua_toboolean(L, -1)) {
-    /* This is a fetched object, free it */
+  /* Only a userdata that came out of cipher.fetch() holds a reference;
+   * cipher.get() borrows the library's own object and must free nothing. */
+  if (openssl_shared_ref_down(L, cipher))
     EVP_CIPHER_free(cipher);
-    /* Remove the marker */
-    lua_pushnil(L);
-    lua_rawsetp(L, LUA_REGISTRYINDEX, cipher);
-  }
-  lua_pop(L, 1);
 
   return 0;
 }
@@ -562,7 +571,7 @@ openssl.evp_cipher object
 @type evp_cipher
 */
 /***
-get infomation of evp_cipher object
+get information of evp_cipher object
 
 @function info
 @treturn table info keys include name,block_size,key_length,iv_length,flags,mode
@@ -820,6 +829,11 @@ static int openssl_evp_cipher_final(lua_State *L)
   lua_rawgetp(L, LUA_REGISTRYINDEX, c);
   mode = lua_tointeger(L, -1);
 
+  /* Anything still in the queue belongs to an earlier, unrelated call (the
+   * module-load probes are the usual source) and would be reported as the
+   * reason this call failed.  Same defect as ROADMAP R-01 in the KEM path. */
+  ERR_clear_error();
+
   if (mode == DO_CIPHER)
     ret = EVP_CipherFinal_ex(c, (byte *)out, &outl);
   else if (mode == DO_ENCRYPT)
@@ -834,11 +848,23 @@ static int openssl_evp_cipher_final(lua_State *L)
     lua_pushlstring(L, out, outl);
     return 1;
   }
+
+  /* A failed AEAD tag check (GCM, CCM, OCB) and a failed padding check return
+   * 0 without pushing anything at all, so ERR_reason_error_string() has
+   * nothing to say; say what actually happened instead of "UNKNOWN ERROR".
+   * ROADMAP R-07 asserts this on an SM4-GCM tag mismatch. */
+  if (ERR_peek_error() == 0) {
+    lua_pushnil(L);
+    lua_pushfstring(L, "%s failed: wrong key or IV, or a bad padding/AEAD tag",
+                    mode == DO_DECRYPT ? "decrypt final" : "final");
+    lua_pushnil(L);
+    return 3;
+  }
   return openssl_pushresult(L, ret);
 }
 
 /***
-get infomation of evp_cipher_ctx object
+get information of evp_cipher_ctx object
 
 @function info
 @treturn table info keys include block_size,key_length,iv_length,flags,mode,nid,type, evp_cipher
@@ -905,7 +931,9 @@ static int openssl_cipher_ctx_ctrl(lua_State *L)
   /* NOTE: libressl 4.0.0 without EVP_CTRL_SET_KEY_LENGTH */
   case EVP_CTRL_SET_KEY_LENGTH:
 #endif
+#ifdef LUAOPENSSL_HAVE_RC2_CTRL
   case EVP_CTRL_SET_RC2_KEY_BITS:
+#endif
   case EVP_CTRL_SET_RC5_ROUNDS:
   case EVP_CTRL_GCM_SET_IVLEN:  // EVP_CTRL_CCM_SET_IVLEN
     arg = luaL_checkint(L, 3);
@@ -923,7 +951,9 @@ static int openssl_cipher_ctx_ctrl(lua_State *L)
     ret = openssl_pushresult(L, ret);
     break;
   }
+#ifdef LUAOPENSSL_HAVE_RC2_CTRL
   case EVP_CTRL_GET_RC2_KEY_BITS:
+#endif
   case EVP_CTRL_GET_RC5_ROUNDS:
     ret = EVP_CIPHER_CTX_ctrl(ctx, type, 0, &arg);
     if (ret == 1) {
@@ -1045,8 +1075,10 @@ static LuaL_Enumeration evp_ctrls_code[] = {
 #if defined(EVP_CTRL_SET_KEY_LENGTH)
   { "EVP_CTRL_SET_KEY_LENGTH",                EVP_CTRL_SET_KEY_LENGTH                },
 #endif
+#ifdef LUAOPENSSL_HAVE_RC2_CTRL
   { "EVP_CTRL_GET_RC2_KEY_BITS",              EVP_CTRL_GET_RC2_KEY_BITS              },
   { "EVP_CTRL_SET_RC2_KEY_BITS",              EVP_CTRL_SET_RC2_KEY_BITS              },
+#endif
   { "EVP_CTRL_GET_RC5_ROUNDS",                EVP_CTRL_GET_RC5_ROUNDS                },
   { "EVP_CTRL_SET_RC5_ROUNDS",                EVP_CTRL_SET_RC5_ROUNDS                },
   { "EVP_CTRL_RAND_KEY",                      EVP_CTRL_RAND_KEY                      },

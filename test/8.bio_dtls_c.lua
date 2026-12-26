@@ -56,9 +56,12 @@ local function mk_connection(_host, _port, i)
     local s = "aaa"
     io.write(".")
     io.flush()
-    assert(cli:write(s))
-    assert(cli:read())
+    for _ = 1, 100 do
+      assert(cli:write(s))
+      assert(cli:read())
+    end
     cli:shutdown()
+    cli:free()
   end
   openssl.errors()
 end

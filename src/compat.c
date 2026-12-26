@@ -16,6 +16,254 @@ versions by providing missing functions for older versions.
 #include <lua.h>
 #include <lualib.h>
 
+#include <openssl/evp.h>
+#include <openssl/objects.h>
+
+#include <stdio.h>
+#include <string.h>
+
+/* ---------------------------------------------------------------------------
+ * Runtime version probing
+ *
+ * Kept outside the #if blocks below, so it is compiled in for every OpenSSL /
+ * LibreSSL version. See "Build-time version vs runtime version" in private.h
+ * for how the two are meant to be used.
+ * ------------------------------------------------------------------------- */
+
+/* Pull the version number out of a string such as "LibreSSL 3.8.2" and encode
+ * it in the legacy 0xMNNFFPPS layout (status filled with 0x0f), so it matches
+ * LIBRESSL_VERSION_NUMBER.
+ * LibreSSL only: its SSLeay() is a fixed 0x20000000L and OpenSSL_version_num()
+ * behaves differently from release to release, so neither can be trusted.
+ * OpenSSL takes the number straight from the API, no text parsing involved.
+ * Returns 0 when the text cannot be parsed. */
+static unsigned long
+ossl_rt_parse_version_num(const char *text)
+{
+  unsigned int major = 0, minor = 0, patch = 0;
+  const char *p;
+
+  if (text == NULL)
+    return 0;
+
+  /* Skip an "OpenSSL" / "LibreSSL" style prefix and find the first digit. */
+  p = text;
+  while (*p && (*p < '0' || *p > '9'))
+    p++;
+  if (*p == 0)
+    return 0;
+
+  if (sscanf(p, "%u.%u.%u", &major, &minor, &patch) < 2)
+    return 0;
+
+  /* Use LibreSSL's own 0xMNNFFPPS layout with the status byte filled in as
+   * 0x0f, so the result is identical to LIBRESSL_VERSION_NUMBER and existing
+   * constant comparisons such as `_opensslv < 0x3050000f` keep working. */
+  return ((unsigned long)(major & 0xff) << 28) | ((unsigned long)(minor & 0xff) << 20) |
+         ((unsigned long)(patch & 0xff) << 12) | 0x0fUL;
+}
+
+unsigned long
+ossl_rt_version_num(void)
+{
+#if defined(LIBRESSL_VERSION_NUMBER)
+  /* LibreSSL: SSLeay() is a fixed 0x20000000L and OpenSSL_version_num() is
+   * inconsistent across releases, so neither can order versions. The runtime
+   * version can only be read from the text; fall back to the build-time
+   * constant when that fails. */
+  unsigned long v = ossl_rt_parse_version_num(ossl_rt_version_text());
+  return v ? v : (unsigned long)LIBRESSL_VERSION_NUMBER;
+#elif OPENSSLV_LESS(0x10100000L)
+  return (unsigned long)SSLeay();
+#else
+  return (unsigned long)OpenSSL_version_num();
+#endif
+}
+
+const char *
+ossl_rt_version_text(void)
+{
+#if defined(LIBRESSL_VERSION_NUMBER) || OPENSSLV_LESS(0x10100000L)
+  return SSLeay_version(SSLEAY_VERSION);
+#else
+  return OpenSSL_version(OPENSSL_VERSION);
+#endif
+}
+
+int
+ossl_rt_is_libressl(void)
+{
+  const char *text = ossl_rt_version_text();
+  return text != NULL && strncmp(text, "LibreSSL", 8) == 0;
+}
+
+/* Pack major.minor.patch into the layout of the library that is **actually
+ * loaded**.
+ *
+ * The layout has to follow the real library; looking at major alone is not
+ * enough:
+ *   OpenSSL 3.0+   0xMNN00PP0  -> patch at bit4
+ *   OpenSSL < 3.0  0xMNNFFPPS  -> fix at bit12, the low 4 bits are status
+ *   LibreSSL       0xMNNFFPPS  -> legacy layout even when major is already 3
+ *                                 (3.8.2 for instance)
+ *
+ * Only with the runtime layout does a plain unsigned long comparison mean the
+ * same as a semantic one. Across majors the high byte dominates, so mixing the
+ * two layouts still orders correctly. */
+unsigned long long
+ossl_pack_version(unsigned int major, unsigned int minor, unsigned int patch)
+{
+  unsigned long long base =
+    ((unsigned long long)(major & 0xff) << 28) | ((unsigned long long)(minor & 0xff) << 20);
+  if (major >= 3 && !ossl_rt_is_libressl())
+    return base | ((unsigned long long)(patch & 0xff) << 4);
+  return base | ((unsigned long long)(patch & 0xff) << 12);
+}
+
+int
+ossl_rt_version_ge(unsigned long v)
+{
+  return ossl_rt_version_num() >= v;
+}
+
+int
+ossl_rt_matches_build(void)
+{
+  /* Compare major.minor.fix only: OpenSSL's status byte (0xbf and friends)
+   * changes when a distro repackages a release, which says nothing about
+   * capabilities, so comparing it only produces false alarms. */
+  unsigned long rt = ossl_rt_version_num() & 0xfffff000UL;
+  unsigned long bt = (unsigned long)OPENSSL_VERSION_NUMBER & 0xfffff000UL;
+
+#if defined(LIBRESSL_VERSION_NUMBER)
+  /* For LibreSSL the header constant and the parsed runtime text do not come
+   * from the same source, so compare major.minor only and avoid meaningless
+   * mismatch warnings. */
+  rt &= 0xfff00000UL;
+  bt = (unsigned long)LIBRESSL_VERSION_NUMBER & 0xfff00000UL;
+#endif
+  return rt == bt;
+}
+
+/* ---------------------------------------------------------------------------
+ * Tongsuo identity and algorithm probes (ROADMAP R-06)
+ *
+ * See the long comments next to LUAOPENSSL_TONGSUO_INFO_TYPE and
+ * ossl_rt_has_cipher() in private.h for why these are probes and not version
+ * comparisons.  Everything here is compiled for every OpenSSL / LibreSSL
+ * version: the only #if is the capability macro that says whether the
+ * OpenSSL_version(int) call exists at all.
+ * ------------------------------------------------------------------------- */
+
+const char *
+ossl_rt_tongsuo_text(void)
+{
+#ifdef LUAOPENSSL_HAVE_OPENSSL_VERSION_INFO
+  /* Upstream and LibreSSL answer an unknown info type with "not available",
+   * never NULL and never a crash (1.1.1, 3.0, 3.5, 4.0, LibreSSL 4.3), so the
+   * prefix is the whole test. */
+  const char *text = OpenSSL_version(LUAOPENSSL_TONGSUO_INFO_TYPE);
+  if (text != NULL && strncmp(text, "Tongsuo", 7) == 0)
+    return text;
+#endif
+  return NULL;
+}
+
+int
+ossl_rt_is_tongsuo(void)
+{
+  return ossl_rt_tongsuo_text() != NULL;
+}
+
+int
+ossl_rt_has_cipher(const char *name)
+{
+  return EVP_get_cipherbyname(name) != NULL;
+}
+
+int
+ossl_rt_has_digest(const char *name)
+{
+  return EVP_get_digestbyname(name) != NULL;
+}
+
+int
+ossl_rt_has_object(const char *name)
+{
+  return OBJ_txt2nid(name) != NID_undef;
+}
+
+/* ---------------------------------------------------------------------------
+ * FIPS mode
+ *
+ * Pre-3.0 has a process-wide switch: FIPS_mode() reads it, FIPS_mode_set()
+ * writes it and fails when no fips-enabled libcrypto is linked.  OpenSSL 3.0
+ * removed both: FIPS is now a property query ("fips=yes") on the default
+ * library context, and whether a given operation ends up in the fips provider
+ * is decided per operation.  EVP_default_properties_is_fips_enabled() reads
+ * that query back, EVP_default_properties_enable_fips() writes it.
+ *
+ * The two are close enough to present one API to openssl.c.  LibreSSL ships
+ * neither (it dropped FIPS support), so it reports "always off" and answers
+ * the setter with -1 rather than a failure with an empty error queue.
+ * ------------------------------------------------------------------------- */
+
+int
+ossl_fips_mode_get(void)
+{
+#if defined(LUAOPENSSL_HAVE_EVP_FIPS_PROPERTY)
+  return EVP_default_properties_is_fips_enabled(NULL) ? 1 : 0;
+#elif defined(LIBRESSL_VERSION_NUMBER)
+  return 0;
+#else
+  return FIPS_mode() ? 1 : 0;
+#endif
+}
+
+int
+ossl_fips_mode_set(int on)
+{
+#if defined(LUAOPENSSL_HAVE_EVP_FIPS_PROPERTY)
+  /* Returns 1 even when no fips provider is installed: it only sets the
+   * default property query, and every later operation then fails on its own
+   * when nothing can satisfy it.  That is how OpenSSL 3.x intends it. */
+  return EVP_default_properties_enable_fips(NULL, on ? 1 : 0) >= 1 ? 1 : 0;
+#elif defined(LIBRESSL_VERSION_NUMBER)
+  (void)on;
+  return -1;
+#else
+  return FIPS_mode_set(on ? 1 : 0) >= 1 ? 1 : 0;
+#endif
+}
+
+/* ---------------------------------------------------------------------------
+ * Key type name for keymgmt-only keys
+ *
+ * A key read back from DER/PEM on OpenSSL 3.x is keymgmt data with no legacy
+ * EVP_PKEY_ASN1_METHOD, so EVP_PKEY_id() answers -1 and every NID lookup in
+ * openssl_pkey_parse() comes back empty.  EVP_PKEY_get0_type_name() knows the
+ * keymgmt name, which is the spelling pkey.new() accepts.  Below 3.0 there is
+ * no keymgmt and no such key, and LibreSSL never grew the function, so both
+ * answer NULL and the caller keeps using its NID tables.
+ * ------------------------------------------------------------------------- */
+
+const char *
+ossl_pkey_type_name(const EVP_PKEY *pkey)
+{
+#if defined(LUAOPENSSL_HAVE_EVP_PKEY_TYPE_NAME)
+  if (pkey == NULL)
+    return NULL;
+  return EVP_PKEY_get0_type_name(pkey);
+#else
+  (void)pkey;
+  return NULL;
+#endif
+}
+
+
+/* Below are the shims needed by pre-1.1.0 (1.0.2 included) only: in those
+ * releases the structs are public and references are bumped by hand with
+ * CRYPTO_add. Since 1.1.0 everything has *_up_ref, so nothing to provide. */
 #if OPENSSLV_LESS(0x10100000L)
 
 int

@@ -2,6 +2,7 @@ lua-openssl toolkit - A free, MIT-licensed OpenSSL binding for Lua.
 
 [![CI](https://github.com/zhaozg/lua-openssl/actions/workflows/ci.yml/badge.svg)](https://github.com/zhaozg/lua-openssl/actions/workflows/ci.yml)
 [![LibreSSL](https://github.com/zhaozg/lua-openssl/actions/workflows/libressl.yml/badge.svg)](https://github.com/zhaozg/lua-openssl/actions/workflows/libressl.yml)
+[![Tongsuo](https://github.com/zhaozg/lua-openssl/actions/workflows/tongsuo.yml/badge.svg)](https://github.com/zhaozg/lua-openssl/actions/workflows/tongsuo.yml)
 [![Coverage Status](https://coveralls.io/repos/github/zhaozg/lua-openssl/badge.svg?branch=master)](https://coveralls.io/github/zhaozg/lua-openssl?branch=master)
 [![luarocks](https://img.shields.io/luarocks/v/zhaozg/openssl)](https://luarocks.org/modules/zhaozg/openssl)
 
@@ -34,7 +35,8 @@ The goal is to fully support openssl, include:
 ### Dependencies
 
 - Requires [Lua](https://www.lua.org/) 5.1/5.2/5.3/5.4 or [luajit](http://luajit.org/) 2.0/2.1.
-- Requires [OpenSSL](https://www.openssl.org/) >= 1.0.0 or [LibreSSL](https://www.libressl.org/) >= v3.3.6.
+- Requires [OpenSSL](https://www.openssl.org/) >= 1.0.2, [LibreSSL](https://www.libressl.org/) >= 3.3.6,
+or [Tongsuo](https://github.com/Tongsuo-Project/Tongsuo) >= 8.5.0.
 - On MacOS, you can install dependencies via Homebrew:
   ```bash
   brew install openssl lua
@@ -43,6 +45,31 @@ The goal is to fully support openssl, include:
 
 It is recommended to use the most up-to-date OpenSSL version because of the
 recent security fixes.
+
+#### Support floor
+
+Those three numbers are the **support floor**. They are spelled once in the C
+code (`LUAOPENSSL_FLOOR_*` in `src/private.h`) and enforced twice:
+
+- at build time, an `#error` stops compilation when the headers are older:
+  `lua-openssl requires OpenSSL >= 1.0.2 (README.md, Support floor)`;
+- at test time, `test/0.version.lua` asserts that the library actually **loaded**
+  is at or above it — the case a compile-time check cannot see, when new headers
+  sit on top of an old `libcrypto`.
+
+`openssl.version()` reports the same pair as `info.floor` / `info.floor_text`, so
+a program can print the requirement its copy of the module was built with:
+
+```lua
+local openssl = require("openssl")
+local _, _, text, info = openssl.version()
+assert(info.num >= info.floor, "below the support floor: " .. info.floor_text)
+```
+
+CI builds the lowest entry of each matrix at the floor itself: OpenSSL 1.0.2u,
+LibreSSL 3.3.6 and Tongsuo 8.5.0.
+
+Below the floor nothing is supported: it may still compile, but no build tests it.
 
 ### Quick Example
 
@@ -108,6 +135,37 @@ To check documentation coverage:
 ```bash
 make check
 ```
+
+### README Examples are Tested
+
+Every Lua block in this document is executed by CI, so a snippet that stops
+working is caught by the build instead of by a user:
+
+```bash
+make check-readme           # parse and run the snippets
+make check-readme-syntax    # parse only, no built module required
+```
+
+Examples that cannot run unattended (they need a server, a certificate in a
+variable, or they loop forever) say so in the document itself, with an HTML
+comment directly above the fence:
+
+    <!-- readme-check: skip needs a certificate in certasstring -->
+
+A `skip` (or `run`) directive also works on the fence's info string and as a
+leading Lua comment.  `--strict` fails when an unrunnable example carries no
+such marker, which keeps the set of skipped examples reviewable.  Run
+`luajit .github/shell/check_readme.lua --help` for the full option list.
+
+An example that needs a newer library than the one installed declares that
+instead of skipping, so the difference between "not supported here" and
+"broken" stays visible:
+
+    <!-- readme-check: requires openssl>=1.1.1 -->
+
+On an older library the example is skipped with both versions named.  On
+LibreSSL, whose version numbers are not comparable with OpenSSL's, the example
+still runs but a failure is reported as unverified rather than failed.
 
 ### lua-openssl Objects
 
@@ -181,6 +239,124 @@ lua_openssl_version, lua_version, openssl_version = openssl.version()
 -- get version number format
 lua_openssl_version, lua_version, openssl_version = openssl.version(true)
 ```
+
+The version reported is the one of the library **loaded at runtime**, not the one
+whose headers were used to build the module. The 4th return value of the string
+form carries the structured information:
+
+```lua
+local _, _, text, info = openssl.version()
+-- info = {
+--   num = 0x30600050, build_num = 0x30600050,
+--   major = 3, minor = 6, patch = 5, patchlevel = 0, status = 0x0,
+--   text = "OpenSSL 3.6.5 29 Sep 2026",
+--   kind = "OpenSSL", build_kind = "OpenSSL",
+--   libressl = false, is_3_plus = true, matches_build = true,
+--   tongsuo = false,
+--   floor = 0x10002000, floor_text = "OpenSSL 1.0.2",
+-- }
+```
+
+`info.tongsuo` says whether the loaded library is Tongsuo. Its version questions
+are all answered with the upstream strings — Tongsuo 8.5.0 reports
+`"OpenSSL 3.5.4 30 Sep 2026"` — so `kind` deliberately stays `"OpenSSL"`, and
+the vendor version is in `info.tongsuo_text` (nil elsewhere):
+
+```lua
+local _, _, _, info = openssl.version()
+if info.tongsuo then
+  print(info.tongsuo_text)   -- "Tongsuo 8.5.0"
+end
+```
+
+`info.floor` / `info.floor_text` are the support floor described under
+[Dependencies](#dependencies): the oldest library this copy of the module was
+built to support.
+
+Test capabilities by number, never by matching the version string:
+
+```lua
+if openssl.version_ge(3, 0) then
+  -- providers and EVP_MAC are available
+end
+if openssl.version_ge("1.1.1") then
+  -- TLS 1.3 is available
+end
+```
+
+`version_ge` accepts either `(major, minor[, patch])` or a single
+`"major.minor[.patch]"` string and always compares against the library loaded at
+runtime.
+
+`matches_build == false` means the module was built against different headers
+than the library that got loaded; trust the runtime values (`num`, `version_ge`)
+over anything the compiler decided, and ideally rebuild against the right headers.
+
+### Algorithm probes
+
+Whether an algorithm exists is a property of the library that was built and
+loaded, not of its version number: a `--no-rc2` configuration, an unloaded
+provider and Tongsuo dropping RC2 are all invisible to a version comparison.
+`openssl.features()` asks the library itself (`EVP_get_cipherbyname()`,
+`EVP_get_digestbyname()`, `OBJ_txt2nid()`):
+
+```lua
+local f = openssl.features()
+-- f = { sm2 = true, sm3 = true, sm4 = true, rc2 = true, rc4 = true }
+if f.sm4 then
+  local c = openssl.cipher.get("sm4-cbc")
+end
+```
+
+The fields are `sm2`, `sm3`, `sm4`, `rc2` and `rc4`. Any other algorithm is
+asked for with `cipher.get()` / `digest.get()`, which tell the four outcomes
+apart instead of answering everything with a type complaint:
+
+| outcome | result |
+|---------|--------|
+| present | the algorithm object |
+| absent | `nil, message, "absent"` — the object database knows the name (it has a NID), this build has no implementation: `--no-rc4`, a provider that is not loaded, RC2 dropped by Tongsuo |
+| misspelled | `nil, message, "unknown"` — nothing knows the name |
+| wrong type | raises an argument error: `nil`, a table, a userdata of another class |
+
+```lua
+local c, err, why = openssl.cipher.get("rc4")
+if not c then
+  if why == "absent" then
+    -- configured out of this build, or provided by an engine that is not loaded
+  else
+    -- no such algorithm anywhere: "unknown"
+  end
+  print(err, why)
+end
+```
+
+The message is for a human and reads like
+`cipher 'rc5-ecb' has no implementation in this build (NID 121, RC5-ECB)`;
+the third value is the stable part to branch on. `cipher.get()` no longer
+raises for a name it cannot resolve, so a `pcall()` around it is only needed
+for a wrong argument type.
+
+### 国密 TLS (TLCP / NTLS) is out of scope
+
+SM2, SM3 and SM4 are supported and tested as *algorithms*: `openssl.features()`
+reports them, `test/sm2.lua` signs with SM2, `test/2.sm.lua` checks the
+published SM3 and SM4 vectors plus HMAC-SM3, and `test/3.cipher_lookup.lua`
+covers the SM4-GCM tag check.
+
+A TLCP / NTLS **handshake** is not supported. `ssl.ctx_new()` maps only the
+TLS and DTLS method spellings, so a 国密 TLS connection cannot be started from
+this module even on a Tongsuo build that exports `TLCP_method()` and
+`NTLS_method()`:
+
+```text
+openssl.ssl.ctx_new("TLCP")
+  -> bad argument #1 to '?' (only support TLS, DTLS to negotiate highest
+     available SSL/TLS or DTLS version above openssl v1.1.0 ...)
+```
+
+Nothing in `test/` covers a 国密 handshake, and nothing claims to. Treat
+TLCP/NTLS as unsupported rather than as untested.
 
 ### Style
 
@@ -330,6 +506,7 @@ hmac.hmac(alg, msg, key, false) -- hex output
 
 ### Example 4: Iterate a openssl.stack_of_x509(sk_x509) object
 
+<!-- readme-check: skip iterates an sk_x509 stack supplied by the caller -->
 ```lua
 n = #sk
 for i=1, n do
@@ -339,6 +516,7 @@ end
 
 ### Example 5: read and parse certificate
 
+<!-- readme-check: skip needs a PEM certificate in certasstring -->
 ```lua
 local openssl = require('openssl')
 
@@ -369,6 +547,7 @@ test_x509()
 
 - server
 
+<!-- readme-check: skip listens on a TCP port and loops forever -->
 ```lua
 local openssl = require'openssl'
 local bio = openssl.bio
@@ -393,6 +572,7 @@ end
 
 - client
 
+<!-- readme-check: skip needs a server on 127.0.0.1:8383 and stdin input -->
 ```lua
 local openssl = require'openssl'
 local bio = openssl.bio
@@ -416,6 +596,7 @@ print(openssl.errors())
 
 ### Example 7: SSL client access github.com
 
+<!-- readme-check: skip performs a real TLS handshake with the network -->
 ```lua
 local openssl = require("openssl")
 
@@ -490,6 +671,7 @@ print('Done')
 
 ### Example 9: Ed25519 digital signatures
 
+<!-- readme-check: requires openssl>=1.1.1 -->
 ```lua
 local openssl = require('openssl')
 local pkey = openssl.pkey
@@ -514,6 +696,7 @@ print("Key successfully imported")
 
 ### Example 10: X25519 key exchange
 
+<!-- readme-check: requires openssl>=1.1.1 -->
 ```lua
 local openssl = require('openssl')
 local pkey = openssl.pkey
@@ -535,6 +718,7 @@ print("Shared secret established:", openssl.hex(alice_secret))
 
 ### Example 11: ChaCha20-Poly1305 AEAD encryption
 
+<!-- readme-check: requires openssl>=1.1.0 -->
 ```lua
 local openssl = require('openssl')
 local cipher = openssl.cipher

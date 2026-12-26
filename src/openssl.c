@@ -23,9 +23,22 @@ Openssl binding for Lua, provide openssl full function in lua.
 
 /***
 get lua-openssl version
+reports the version of the OpenSSL/LibreSSL library that is **actually loaded at
+runtime**, not the one whose headers were used to build this module. Those two
+differ more often than one expects (distro upgraded libcrypto without rebuilding,
+cross compilation, the same .so dropped onto another box).
+The 4th return value carries the structured form, including the build-time
+version, so a script can tell whether the loaded library matches the headers.
 @function version
 @tparam[opt] boolean format result will be number when set true, or string
-@treturn lua-openssl version, lua version, openssl version
+@treturn string|number lua-openssl version
+@treturn string|number lua version
+@treturn string|number openssl version, as reported by the loaded library
+@treturn table|nil structured info (see table below), only when format is falsy
+@usage
+  local a, b, c, info = openssl.version()
+  -- a="0.11.1"  b="Lua 5.1"  c="OpenSSL 3.6.5 29 Sep 2026"
+  print(info.num >= 0x30000000 and "3.x" or "older")
 */
 static int
 openssl_version(lua_State *L)
@@ -34,24 +47,187 @@ openssl_version(lua_State *L)
   if (num) {
     lua_pushinteger(L, LOPENSSL_VERSION_NUM);
     lua_pushinteger(L, LUA_VERSION_NUM);
-#ifdef LIBRESSL_VERSION_NUMBER
-    lua_pushinteger(L, LIBRESSL_VERSION_NUMBER);
-#else
-    lua_pushinteger(L, OPENSSL_VERSION_NUMBER);
-#endif
+    lua_pushinteger(L, (lua_Integer)ossl_rt_version_num());
+    return 3;
   } else {
     lua_pushstring(L, LOPENSSL_VERSION);
     lua_pushstring(L, LUA_VERSION);
-    lua_pushstring(L, OPENSSL_VERSION_TEXT);
+    lua_pushstring(L, ossl_rt_version_text());
+
+    /* Structured form, a new 4th return value: old code takes the first three
+     * and is unaffected. */
+    lua_createtable(L, 0, 17);
+    {
+      unsigned long rt = ossl_rt_version_num();
+      unsigned long bt = (unsigned long)(
+#if defined(LIBRESSL_VERSION_NUMBER)
+        LIBRESSL_VERSION_NUMBER
+#else
+        OPENSSL_VERSION_NUMBER
+#endif
+      );
+
+      lua_pushinteger(L, (lua_Integer)rt);
+      lua_setfield(L, -2, "num");
+      lua_pushinteger(L, (lua_Integer)bt);
+      lua_setfield(L, -2, "build_num");
+
+      /* Two layouts exist, so fields must be decoded according to the layout
+       * the number was produced in (otherwise patch of 3.6.5 reads as 0), but
+       * this split does **not** affect comparisons:
+       *   3.0 and later 0xMNN00PP0 : 3rd field patch at bit4, no patchlevel/status
+       *   before 3.0    0xMNNFFPPS : 3rd field patch at bit12, plus patchlevel and status
+       * Both layouts order the same way (the high major.minor bytes dominate),
+       * so comparing num directly is safe.
+       * LibreSSL keeps the legacy layout even when its major is already 3. */
+      {
+        unsigned int major = (unsigned int)((rt >> 28) & 0xff);
+        int new_layout = major >= 3 && !ossl_rt_is_libressl();
+        lua_pushinteger(L, (lua_Integer)major);
+        lua_setfield(L, -2, "major");
+        lua_pushinteger(L, (lua_Integer)((rt >> 20) & 0xff));
+        lua_setfield(L, -2, "minor");
+        /* patch is always the third number as printed: 3.6.5 -> 5,
+         * 1.0.2u -> 2. It sits in the FF byte (bit12) in the legacy layout and
+         * at bit4 since 3.x, so its position differs.
+         * patchlevel / status only carry meaning in the legacy layout:
+         *   1.0.2u = 0x100020bf -> fix=02, patchlevel=0x0b (11th patch), status=0xf */
+        if (new_layout) {
+          lua_pushinteger(L, (lua_Integer)((rt >> 4) & 0xff));
+          lua_setfield(L, -2, "patch");
+          lua_pushinteger(L, 0);
+          lua_setfield(L, -2, "patchlevel");
+          lua_pushinteger(L, 0);
+          lua_setfield(L, -2, "status");
+        } else {
+          lua_pushinteger(L, (lua_Integer)((rt >> 12) & 0xff));
+          lua_setfield(L, -2, "patch");
+          lua_pushinteger(L, (lua_Integer)((rt >> 4) & 0xff));
+          lua_setfield(L, -2, "patchlevel");
+          lua_pushinteger(L, (lua_Integer)(rt & 0xf));
+          lua_setfield(L, -2, "status");
+        }
+      }
+
+      lua_pushstring(L, ossl_rt_version_text());
+      lua_setfield(L, -2, "text");
+#if defined(LIBRESSL_VERSION_NUMBER)
+      lua_pushliteral(L, "LibreSSL");
+#else
+      lua_pushliteral(L, "OpenSSL");
+#endif
+      lua_setfield(L, -2, "build_kind");
+      lua_pushstring(L, ossl_rt_is_libressl() ? "LibreSSL" : "OpenSSL");
+      lua_setfield(L, -2, "kind");
+
+      lua_pushboolean(L, ossl_rt_is_libressl());
+      lua_setfield(L, -2, "libressl");
+      lua_pushboolean(L, ossl_rt_matches_build());
+      lua_setfield(L, -2, "matches_build");
+      /* 3.0 and later means the provider / generated-EVP world. LibreSSL may
+       * carry a major of 3 or 4 while keeping the legacy API surface, so it is
+       * never "3 plus" in the sense callers care about. */
+      lua_pushboolean(L, ossl_rt_version_ge(0x30000000UL) && !ossl_rt_is_libressl());
+      lua_setfield(L, -2, "is_3_plus");
+
+      /* Tongsuo answers the version questions with the upstream strings (it is
+       * a 3.5 fork), so its identity comes from its own OpenSSL_version() info
+       * type -- see "Tongsuo detection" in private.h.  kind stays "OpenSSL"
+       * there on purpose: that is what the library says about itself, and
+       * scripts branching on kind must keep working.  Branch on info.tongsuo
+       * instead, and read the vendor version out of tongsuo_text. */
+      {
+        const char *tongsuo = ossl_rt_tongsuo_text();
+        lua_pushboolean(L, tongsuo != NULL);
+        lua_setfield(L, -2, "tongsuo");
+        if (tongsuo != NULL) {
+          lua_pushstring(L, tongsuo);
+          lua_setfield(L, -2, "tongsuo_text");
+        }
+      }
+
+      /* Support floor: the oldest library this module builds against.  Same
+       * numbers as README.md "Support floor", enforced by the #error in
+       * private.h for the headers and by test/0.version.lua for the library
+       * actually loaded.  Encoded in the runtime layout like num, so
+       * `info.num >= info.floor` is a plain comparison. */
+      lua_pushinteger(L, (lua_Integer)ossl_pack_version(LUAOPENSSL_FLOOR_MAJOR,
+                                                       LUAOPENSSL_FLOOR_MINOR,
+                                                       LUAOPENSSL_FLOOR_PATCH));
+      lua_setfield(L, -2, "floor");
+      lua_pushliteral(L, LUAOPENSSL_FLOOR_TEXT);
+      lua_setfield(L, -2, "floor_text");
+    }
+    return 4;
   }
-  return 3;
+}
+
+/* Turn text such as "3.6.5", "1.0.2" or "OpenSSL 3.6.5 29 Sep 2026" into a
+ * version number. A non-numeric prefix is allowed, so the whole string returned
+ * by openssl.version() can be passed in directly.
+ * Returns 1 and writes *out on success, 0 on failure. */
+static int
+openssl_parse_version_string(const char *text, unsigned long long *out)
+{
+  unsigned int major = 0, minor = 0, patch = 0;
+  const char *p = text;
+
+  if (text == NULL) return 0;
+  while (*p && (*p < '0' || *p > '9')) p++;
+  if (*p == 0) return 0;
+  if (sscanf(p, "%u.%u.%u", &major, &minor, &patch) < 2) return 0;
+
+  /* major == 0 is allowed on purpose: ancient releases such as 0.9.8 must
+   * remain comparable. */
+  *out = ossl_pack_version(major, minor, patch);
+  return 1;
+}
+
+/***
+test whether the loaded OpenSSL/LibreSSL is at least a given version
+Compares against the **runtime** library, so it keeps working when the module
+was built against older headers than the library actually loaded.
+Accepts either `(major, minor[, patch])` or a single `"major.minor[.patch]"`.
+Comparing numerically is what callers should do instead of matching the version
+string (`openssl.version():match("1.0.2")` breaks the moment a new release
+renumbers something, and says nothing at all about the library actually loaded).
+@function version_ge
+@tparam integer|string major major version, or "M.N[.P]"
+@tparam[opt=0] integer minor
+@tparam[opt=0] integer patch
+@treturn boolean
+@usage
+  if openssl.version_ge(1, 1, 1) then
+    -- TLS 1.3 is available
+  end
+  if openssl.version_ge("3.0") then
+    -- providers, EVP_MAC, ...
+  end
+*/
+static int
+openssl_version_ge(lua_State *L)
+{
+  unsigned long long want;
+
+  if (lua_type(L, 1) == LUA_TSTRING) {
+    if (!openssl_parse_version_string(lua_tostring(L, 1), &want))
+      return luaL_error(L, "bad version string: %s", lua_tostring(L, 1));
+  } else {
+    unsigned int major = (unsigned int)luaL_checkinteger(L, 1);
+    unsigned int minor = (unsigned int)luaL_optinteger(L, 2, 0);
+    unsigned int patch = (unsigned int)luaL_optinteger(L, 3, 0);
+    want = ossl_pack_version(major, minor, patch);
+  }
+
+  lua_pushboolean(L, (unsigned long long)ossl_rt_version_num() >= want);
+  return 1;
 }
 
 /***
 hex encode or decode string
 @function hex
 @tparam string str
-@tparam[opt=true] boolean encode true to encoed, false to decode
+@tparam[opt=true] boolean encode true to encode, false to decode
 @treturn string
 */
 static int openssl_hex(lua_State *L)
@@ -82,7 +258,7 @@ static int openssl_hex(lua_State *L)
 base64 encode or decode
 @function base64
 @tparam string|bio input
-@tparam[opt=true] boolean encode true to encoed, false to decode
+@tparam[opt=true] boolean encode true to encode, false to decode
 @tparam[opt=true] boolean NO_NL default true without newline, false with newline
 @treturn string
 */
@@ -163,7 +339,7 @@ static int openssl_list(lua_State *L)
 }
 
 /***
-get last or given error infomation
+get last or given error information
 
 Most lua-openssl function or methods return nil or false when error or
 failed, followed by string type error _reason_ and number type error _code_,
@@ -343,34 +519,51 @@ static int openssl_random_bytes(lua_State *L)
 }
 
 /***
-set FIPS mode
-@function FIPS_mode
-@tparam boolean fips true enable FIPS mode, false disable it.
-@treturn boolean success
-*/
+get or set FIPS mode.
 
-/***
-get FIPS mode
+With no argument this is a query and always returns one boolean: `true` when FIPS
+mode is on, `false` when it is off.
+
+With an argument it switches FIPS mode on or off and returns `true`, or `nil`
+plus an error message when the switch failed.
+
+On OpenSSL 3.x there is no process-wide FIPS switch any more.  The query reports
+whether the default property query carries `fips=yes`, and the setter adds or
+removes that property, so a later operation gets served by the fips provider
+(or fails because no provider can satisfy the query).  LibreSSL has no FIPS
+mode at all: the query returns `false`, the setter returns
+`nil, "FIPS mode is not supported by this OpenSSL build"`.
 @function FIPS_mode
-@treturn boolean return true when FIPS mode enabled, false when FIPS mode disabled.
+@tparam[opt] boolean fips true enable FIPS mode, false disable it; omit to query
+@treturn boolean FIPS mode is on (query) or the switch succeeded (set)
+@treturn[2] nil the switch failed
+@treturn[2] string error message
+@see openssl/evp.h:EVP_default_properties_is_fips_enabled
+@see openssl/crypto.h:FIPS_mode
+@usage
+local on = openssl.FIPS_mode()       -- query, always one boolean
+assert(openssl.FIPS_mode(true))      -- switch on, true or nil + error
 */
 static int
 openssl_fips_mode(lua_State *L)
 {
+  int on  = 0;
   int ret = 0;
-#if !defined(LIBRESSL_VERSION_NUMBER) && (OPENSSL_VERSION_NUMBER < 0x30000000L)
-  int on = 0;
-  if (lua_isnone(L, 1)) {
-    lua_pushboolean(L, FIPS_mode());
-    ret = 1;
-  } else {
-    on = auxiliar_checkboolean(L, 1);
-    ret = FIPS_mode_set(on);
-    ret = openssl_pushresult(L, ret);
-  }
-#endif
 
-  return ret;
+  if (lua_isnone(L, 1)) {
+    lua_pushboolean(L, ossl_fips_mode_get());
+    return 1;
+  }
+
+  on  = auxiliar_checkboolean(L, 1);
+  ret = ossl_fips_mode_set(on);
+  if (ret < 0) {
+    lua_pushnil(L);
+    lua_pushstring(L, "FIPS mode is not supported by this OpenSSL build");
+    return 2;
+  }
+
+  return openssl_pushresult(L, ret);
 }
 
 #ifndef OPENSSL_NO_CRYPTO_MDEBUG
@@ -394,6 +587,57 @@ openssl_mem_leaks(lua_State *L)
 #endif
 
 /***
+probe which algorithms the loaded library really offers
+
+Every field is answered by asking the library -- `EVP_get_cipherbyname()`,
+`EVP_get_digestbyname()`, `OBJ_txt2nid()` -- never by comparing version
+numbers, so a build configured `no-rc2` (or a cipher only an engine provides)
+is described correctly.  This is how to ask "can I use SM4 here?" without
+arguing with a message: `cipher.get()` / `digest.get()` answer `nil, message,
+why` with why "absent" or "unknown" for a name this build has no
+implementation for or does not know at all (see openssl_algorithm_get()).
+
+The set is deliberately small: the 国密 algorithms and the two weak ciphers
+vendors disagree about.  Everything else goes through `cipher.get()` /
+`digest.get()` as before.
+
+@function features
+@treturn table boolean per algorithm, see the fields below
+@field sm2 true when the SM2 algorithm object is known (`OBJ_txt2nid("SM2")`)
+@field sm3 true when the SM3 digest is available
+@field sm4 true when the SM4 cipher is available (`EVP_get_cipherbyname("sm4-ecb")`)
+@field rc2 true when the RC2 cipher is available; false on Tongsuo and on any build configured `no-rc2`
+@field rc4 true when the RC4 cipher is available
+@see openssl/evp.h:EVP_get_cipherbyname
+@usage
+  local f = openssl.features()
+  if f.sm4 then
+    local c = openssl.cipher.get("sm4-cbc")
+  end
+  if not f.rc2 then
+    -- Tongsuo, or an OpenSSL built with --no-rc2
+  end
+*/
+static int
+openssl_features(lua_State *L)
+{
+  lua_createtable(L, 0, 5);
+
+  lua_pushboolean(L, ossl_rt_has_object("SM2"));
+  lua_setfield(L, -2, "sm2");
+  lua_pushboolean(L, ossl_rt_has_digest("sm3"));
+  lua_setfield(L, -2, "sm3");
+  lua_pushboolean(L, ossl_rt_has_cipher("sm4-ecb"));
+  lua_setfield(L, -2, "sm4");
+  lua_pushboolean(L, ossl_rt_has_cipher("rc2-ecb"));
+  lua_setfield(L, -2, "rc2");
+  lua_pushboolean(L, ossl_rt_has_cipher("rc4"));
+  lua_setfield(L, -2, "rc4");
+
+  return 1;
+}
+
+/***
 get openssl engine object
 @function engine
 @tparam string engine_id
@@ -401,6 +645,8 @@ get openssl engine object
 */
 static const luaL_Reg eay_functions[] = {
   { "version",     openssl_version       },
+  { "version_ge",  openssl_version_ge    },
+  { "features",    openssl_features      },
   { "list",        openssl_list          },
   { "hex",         openssl_hex           },
   { "base64",      openssl_base64        },
@@ -598,7 +844,7 @@ luaopen_openssl(lua_State *L)
   luaL_setfuncs(L, eay_functions, 0);
 
 #if !defined(LIBRESSL_VERSION_NUMBER) || LIBRESSL_VERSION_NUMBER < 0x30900000L
-  /* NOTE: refact lhash/conf module */
+  /* NOTE: refactor lhash/conf module */
   openssl_register_lhash(L);
 #endif
 
